@@ -1,6 +1,9 @@
 import numpy as np
 import cv2
 from models import ImageFragment
+from ortools.constraint_solver import routing_enums_pb2, pywrapcp
+from collections.abc import Callable
+from functools import partial
 
 def count_left_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int = 30) -> int:
     """
@@ -33,51 +36,7 @@ def count_left_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int
             
     return blank_count
 
-def reconstruct_unrotated_strips(fragments_list: list[ImageFragment]):
-    # dont handle empty fragment list
-    if not fragments_list:
-        return None
-    
-    # 1. extract edge data for each fragment
-    # for each fragment we extract (for each of 2 side borders) a chain of pixel brightnesses
-    # save those into a list: fragment (object), left pixel chain, right pixel chain
-
-    processed_fragments = []
-    for fragment in fragments_list:
-        data = fragment.data
-        
-        # extract the alpha channel to find the visible bounds
-        alpha = data[:, :, 3]
-        
-        # find indices of columns that have at least one visible (non-transparent) pixel
-        valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
-        if len(valid_cols) == 0:
-            continue  # skip entirely transparent fragments
-            
-        left_col_idx = valid_cols[0]
-        right_col_idx = valid_cols[-1]
-        
-        # crop the fragment data to remove transparent side padding
-        cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
-        
-        # extract left and right edge pixels (ignoring the alpha channel for matching)
-        left_edge_bgr = cropped_data[:, 0, :3]
-        right_edge_bgr = cropped_data[:, -1, :3]
-        
-        # convert the edges to chains of pixel brightness (grayscale)
-        # reshape to (H, 1, 3) to use cv2.cvtColor, then flatten to a 1D float array
-        left_chain = cv2.cvtColor(left_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-        right_chain = cv2.cvtColor(right_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-
-        # combine them into a dictionary with the fragment and cropped data
-        processed_fragments.append({
-            'fragment': fragment,
-            'cropped_data': cropped_data,
-            'left_chain': left_chain,
-            'right_chain': right_chain
-        })
-
-    # 2. find the true left edge (most blank lines on the left)
+def find_best_anchor_idx(processed_fragments: list[dict]):
     best_anchor_idx = 0
     max_blank_cols = -1
 
@@ -87,11 +46,79 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment]):
         if blank_cols > max_blank_cols:
             max_blank_cols = blank_cols
             best_anchor_idx = i
-    
-    # 3. deciding which strips to connect with each other
-    # placeholder (very weak algorithm): we take 1 piece, check match with every other piece, match it to the best one
-    # repeat until all fragments are matched
-    
+
+    return best_anchor_idx
+
+def blur_fragment_preserve_alpha(
+    bgra_data: np.ndarray,
+    ksize: tuple[int, int] = (5, 5),
+    sigma_x: float = 0.0
+) -> np.ndarray:
+    """
+    Applies a Gaussian blur to the BGR channels of a BGRA image while keeping
+    the alpha channel untouched and preventing transparent padding from
+    bleeding into visible borders.
+    """
+    bgr = bgra_data[:, :, :3].astype(np.float32)
+    alpha = bgra_data[:, :, 3]
+
+    # Binary mask of visible pixels (1.0 where visible, 0.0 where transparent)
+    mask = (alpha > 0).astype(np.float32)
+
+    # Zero out transparent pixels so any hidden RGB noise doesn't bleed in
+    weighted_bgr = bgr * mask[:, :, np.newaxis]
+
+    # Blur both the masked color data and the mask with the exact same kernel
+    blurred_bgr = cv2.GaussianBlur(weighted_bgr, ksize, sigma_x)
+    blurred_mask = cv2.GaussianBlur(mask, ksize, sigma_x)
+
+    # Normalize blurred colors by the blurred mask weight to remove dark halos
+    normalized_bgr = np.zeros_like(bgr)
+    valid = blurred_mask > 1e-6
+    normalized_bgr[valid] = blurred_bgr[valid] / blurred_mask[valid, np.newaxis]
+
+    # Recombine blurred BGR with the original, sharp alpha channel
+    result = np.empty_like(bgra_data)
+    result[:, :, :3] = np.clip(normalized_bgr, 0, 255).astype(bgra_data.dtype)
+    result[:, :, 3] = alpha
+
+    return result
+
+def score_edges_equal_values(left_frag: dict, right_frag: dict) -> float:
+    """
+    Scores compatibility of attaching right_frag to the right of left_frag
+    by comparing their adjoining unblurred edge chains pixel-by-pixel.
+    """
+    edge1 = left_frag['right_chain']
+    edge2 = right_frag['left_chain']
+    return float(np.sum((edge1 - edge2) ** 2))
+
+def score_edges_with_blur(
+    left_frag: dict,
+    right_frag: dict,
+    weight_blurred: float = 0.5
+) -> float:
+    """
+    Scores compatibility of attaching right_frag to the right of left_frag
+    using a weighted sum of blurred and unblurred edge differences.
+    weight_blurred should be between 0.0 and 1.0.
+    """
+    edge1 = left_frag['right_chain']
+    edge2 = right_frag['left_chain']
+    edge1_blurred = left_frag['right_chain_blurred']
+    edge2_blurred = right_frag['left_chain_blurred']
+
+    unblurred_score = np.sum((edge1 - edge2) ** 2)
+    blurred_score = np.sum((edge1_blurred - edge2_blurred) ** 2)
+    return float(weight_blurred * blurred_score + (1.0 - weight_blurred) * unblurred_score)
+
+def reconstruct_append_from_left(
+        processed_fragments: list[dict],
+        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+    ) -> np.ndarray:
+    # find the true left edge (most blank lines on the left)    
+    best_anchor_idx = find_best_anchor_idx(processed_fragments)
+
     # we maintain a growing list of assembled pieces, starting with the first one,
     # and attach the best matching piece to its right side until all are used
 
@@ -104,14 +131,8 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment]):
         best_match_idx = -1
         attach_to_left = False
         
-        # the exposed right edge of our currently assembled block
-        assembled_edge = assembled[-1]['right_chain']
-        
         for i, cand in enumerate(unmatched):
-            cand_left = cand['left_chain']
-            
-            # score candidate's LEFT edge against the assembled RIGHT edge
-            score = np.sum((cand_left - assembled_edge) ** 2)
+            score = score_function(assembled[-1], cand)
             
             if score < best_match_score:
                 best_match_score = score
@@ -130,5 +151,244 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment]):
     # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
     images_to_combine = [item['cropped_data'] for item in assembled]
     reconstructed_image = np.hstack(images_to_combine)
+
+    return reconstructed_image
+
+
+def reconstruct_best_matches_recursively(
+        processed_fragments: list[dict], 
+        variance_threshold: float = 10.0,
+        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+    ) -> np.ndarray:
+    # use a dictionary to track active blocks by a unique ID
+    blocks = {i: frag.copy() for i, frag in enumerate(processed_fragments)}
+    scores = {}
+    next_id = len(blocks)
+
+    active_ids = list(blocks.keys())
+
+    # initialize the score matrix once
+    for i in active_ids:
+        for j in active_ids:
+            if i == j:
+                continue
+            
+            right_edge = blocks[i]['right_chain']
+            left_edge = blocks[j]['left_chain']
+            
+            # limit considered edges only to those with significant variance
+            if np.var(right_edge) < variance_threshold or np.var(left_edge) < variance_threshold:
+                scores[(i, j)] = float('inf')
+            else:
+                scores[(i, j)] = score_function(blocks[i], blocks[j])
+
+    # iteratively merge the best matches
+    while len(blocks) > 1:
+        # find the best valid pair in the matrix
+        best_pair = None
+        best_score = float('inf')
+        
+        for pair, score in scores.items():
+            if score < best_score:
+                best_score = score
+                best_pair = pair
+                
+        # if no valid textured matches remain, stop merging
+        if best_pair is None:
+            break
+            
+        left_id, right_id = best_pair
+        
+        # create the new combined block
+        left_block = blocks[left_id]
+        right_block = blocks[right_id]
+        
+        new_block = {
+            'cropped_data': np.hstack((left_block['cropped_data'], right_block['cropped_data'])),
+            'left_chain': left_block['left_chain'],
+            'right_chain': right_block['right_chain'],
+            'left_chain_blurred': left_block['left_chain_blurred'],
+            'right_chain_blurred': right_block['right_chain_blurred']
+        }
+        
+        new_id = next_id
+        next_id += 1
+        
+        # remove the old blocks from active tracking
+        del blocks[left_id]
+        del blocks[right_id]
+        
+        # inherit scores for the new block
+        for other_id in blocks.keys():
+            # attaching 'other' to the RIGHT of our new block uses the right block's old right edge
+            scores[(new_id, other_id)] = scores[(right_id, other_id)]
+            
+            # attaching 'other' to the LEFT of our new block uses the left block's old left edge
+            scores[(other_id, new_id)] = scores[(other_id, left_id)]
+            
+        # cleanup the score matrix: remove all entries containing the old IDs
+        scores = {pair: score for pair, score in scores.items() 
+                  if pair[0] not in (left_id, right_id) and pair[1] not in (left_id, right_id)}
+                  
+        # add the new block to our active tracking
+        blocks[new_id] = new_block
+
+    # fallback to append_from_left for remaining pieces (margins / blank edges)
+    remaining_blocks = list(blocks.values())
+    if len(remaining_blocks) == 1:
+        return remaining_blocks[0]['cropped_data']
+    else:
+        return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
+
+
+def reconstruct_atsp_ortools(
+    processed_fragments: list[dict],
+    time_limit_seconds: int = 2,
+    use_anchor: bool = False,
+    score_function: Callable[[dict, dict], float] = score_edges_with_blur
+) -> np.ndarray:
+    """
+    Reconstructs strips by solving an Asymmetric TSP with a dummy node
+    using Google OR-Tools.
+    """
+    n = len(processed_fragments)
+    if n == 1:
+        return processed_fragments[0]['cropped_data']
+
+    # Node n is the dummy node representing the open ends of the image
+    dummy_idx = n
+    num_nodes = n + 1
+
+    # Build integer cost matrix (OR-Tools requires int costs)
+    cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                cost_matrix[i, j] = int(round(
+                    score_function(processed_fragments[i], processed_fragments[j])
+                ))
+
+    # Optional: force the leftmost strip to be the anchor
+    if use_anchor:
+        anchor_idx = find_best_anchor_idx(processed_fragments)
+        big_cost = int(cost_matrix.max()) * n + 1
+        for j in range(n):
+            if j != anchor_idx:
+                cost_matrix[dummy_idx, j] = big_cost
+
+    # Set up OR-Tools routing model (1 vehicle starting/ending at dummy_idx)
+    manager = pywrapcp.RoutingIndexManager(num_nodes, 1, dummy_idx)
+    routing = pywrapcp.RoutingModel(manager)
+
+    def distance_callback(from_index, to_index):
+        from_node = manager.IndexToNode(from_index)
+        to_node = manager.IndexToNode(to_index)
+        return int(cost_matrix[from_node, to_node])
+
+    transit_cb = routing.RegisterTransitCallback(distance_callback)
+    routing.SetArcCostEvaluatorOfAllVehicles(transit_cb)
+
+    search_params = pywrapcp.DefaultRoutingSearchParameters()
+    search_params.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    search_params.local_search_metaheuristic = (
+        routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    )
+    search_params.time_limit.seconds = time_limit_seconds
+
+    solution = routing.SolveWithParameters(search_params)
+    if not solution:
+        # Fallback if solver fails to find a solution within the time limit
+        print("failed to find an ATSP solution within the time limit; using fallback instead")
+        return reconstruct_best_matches_recursively(processed_fragments.copy(), score_function=score_function)
+
+    # Extract strip order, skipping the dummy node
+    order = []
+    index = routing.Start(0)
+    while not routing.IsEnd(index):
+        node = manager.IndexToNode(index)
+        if node != dummy_idx:
+            order.append(node)
+        index = solution.Value(routing.NextVar(index))
+
+    images_to_combine = [processed_fragments[i]['cropped_data'] for i in order]
+    return np.hstack(images_to_combine)
+
+def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach = "ortools", score = "blur"):
+    # dont handle empty fragment list
+    if not fragments_list:
+        return None
+    
+    # 1. extract edge data for each fragment
+    # for each fragment we extract (for each of 2 side borders) a chain of pixel brightnesses
+    # save those into a list: fragment (object), left pixel chain, right pixel chain
+
+    processed_fragments = []
+    for fragment in fragments_list:
+        data = fragment.data
+        blurred_data = blur_fragment_preserve_alpha(fragment.data.copy(), ksize=(11, 11), sigma_x=50)
+        
+        # extract the alpha channel to find the visible bounds
+        alpha = data[:, :, 3]
+        
+        # find indices of columns that have at least one visible (non-transparent) pixel
+        valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
+        if len(valid_cols) == 0:
+            continue  # skip entirely transparent fragments
+            
+        left_col_idx = valid_cols[0]
+        right_col_idx = valid_cols[-1]
+        
+        # crop the fragment data to remove transparent side padding
+        cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
+        cropped_blurred_data = blurred_data[:, left_col_idx:right_col_idx + 1, :]
+        
+        # extract left and right edge pixels (ignoring the alpha channel for matching)
+        left_edge_bgr = cropped_data[:, 0, :3]
+        right_edge_bgr = cropped_data[:, -1, :3]
+        left_edge_blurred_bgr = cropped_blurred_data[:, 0, :3]
+        right_edge_blurred_bgr = cropped_blurred_data[:, -1, :3]
+        
+        # convert the edges to chains of pixel brightness (grayscale)
+        # reshape to (H, 1, 3) to use cv2.cvtColor, then flatten to a 1D float array
+        left_chain = cv2.cvtColor(left_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+        right_chain = cv2.cvtColor(right_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+        left_chain_blurred = cv2.cvtColor(left_edge_blurred_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+        right_chain_blurred = cv2.cvtColor(right_edge_blurred_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+
+        # combine them into a dictionary with the fragment and cropped data
+        processed_fragments.append({
+            'fragment': fragment,
+            'cropped_data': cropped_data,
+            'left_chain': left_chain,
+            'right_chain': right_chain,
+            'left_chain_blurred': left_chain_blurred,
+            'right_chain_blurred': right_chain_blurred
+        })
+    
+    match approach:
+        case "ortools":
+            reconstruction_function = reconstruct_atsp_ortools
+        case "ortools_anchor":
+            reconstruction_function = partial(reconstruct_atsp_ortools, use_anchor=True)
+        case "greedy_recursive":
+            reconstruction_function = reconstruct_best_matches_recursively
+        case "append_left":
+            reconstruction_function = reconstruct_append_from_left
+        case _:
+            print("Unknown approach. Defaulting to append from left.")
+            reconstruction_function = reconstruct_append_from_left
+
+    match score:
+        case "blur":
+            score_function = score_edges_with_blur
+        case "exact_match":
+            score_function = score_edges_equal_values
+        case _:
+            print("Unknown scoring function. Defaulting to exact match.")
+            score_function = score_edges_equal_values
+
+    reconstructed_image = reconstruction_function(processed_fragments, score_function=score_function)
 
     return reconstructed_image

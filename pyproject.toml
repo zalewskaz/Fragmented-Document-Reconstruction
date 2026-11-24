@@ -6,6 +6,7 @@ dependencies = [
     "customtkinter>=5.2.0",
     "numpy>=1.24.0",
     "opencv-python>=4.7.0",
+    "ortools>=9.15.6755",
     "pillow>=9.0.0",
     "pytesseract>=0.3.10",
     "scipy>=1.18.1",
