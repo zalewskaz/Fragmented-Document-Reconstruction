@@ -5,7 +5,7 @@ import numpy as np
 from dataclasses import dataclass
 from models import ImageFragment
 from tqdm import tqdm
-from processing.background_arrange import pick_background_colour, DARK_BACKGROUND, LIGHT_BACKGROUND
+from processing.background_arrange import pick_background_colour, DARK_BACKGROUND
 
 
 @dataclass

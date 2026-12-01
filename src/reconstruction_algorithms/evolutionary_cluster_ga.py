@@ -7,6 +7,7 @@ import math
 import copy
 import cv2
 from processing import orient_fragments, straighten_fragments
+from src.processing.background_arrange import pick_background_colour, DARK_BACKGROUND
 
 class FitnessEvaluator:
     def __init__(self, fragments, contour_anchors, width, height, scale_factor=4.0, 
@@ -1109,7 +1110,20 @@ class EvolutionaryAlgorithm:
         
         return best_individual, best_score, history_best, history_all
 
-def render_reconstruction(best_chromosome, fragments, board_width, board_height):
+def render_reconstruction(best_chromosome, fragments, board_width, board_height, bg_colour=None):
+    # Picking the background colour
+    if bg_colour is None:
+        visible_pixels = [
+            frag.data[frag.data[:, :, 3] > 0] 
+            for frag in fragments 
+            if frag.data.shape[2] == 4 and np.any(frag.data[:, :, 3] > 0)
+        ]
+        if visible_pixels:
+            all_visible = np.vstack(visible_pixels).reshape(1, -1, 4)
+            bg_colour = pick_background_colour(all_visible)
+        else:
+            bg_colour = DARK_BACKGROUND
+
     # Finding global bounding box
     min_x, min_y = 0, 0 
     max_x, max_y = board_width, board_height 
@@ -1145,14 +1159,7 @@ def render_reconstruction(best_chromosome, fragments, board_width, board_height)
     # Bigger dynamic canvas
     canvas_width = max_x - min_x
     canvas_height = max_y - min_y
-    canvas = np.full((canvas_height, canvas_width, 4), 0, dtype=np.uint8)
-    
-    # Drawing a blue frame for the A4 paper
-    orig_x_offset = -min_x
-    orig_y_offset = -min_y
-    cv2.rectangle(canvas, (orig_x_offset, orig_y_offset), 
-                  (orig_x_offset + board_width, orig_y_offset + board_height), 
-                  (255, 0, 0, 50), 4)
+    canvas = np.full((canvas_height, canvas_width, 4), bg_colour, dtype=np.uint8)
     
     # Putting fragments on paper with shifted coordinate system
     for p in placed_pieces:

@@ -75,5 +75,6 @@ class ExtractionMethod(str, Enum):
     OTSU = "Brightness threshold"
 
 class ReconstructingMethod(str, Enum):
-    # TODO: add actual methods
-    RECONSTRUCTING = "Reconstructing"
+    # TODO: add other methods
+    EVOLUTION = "Evolution Algorithm"
+    EMD = "EMD Matching"

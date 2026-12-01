@@ -594,8 +594,6 @@ class SidebarFrameModule1(ctk.CTkFrame):
                     )
                 self.points_k_entry.grid(row=1, column=1, pady=5, sticky="ew")
         
-        pass
-        
     def reset_params_action(self):
         """Resets parameters to their default state."""
         splitting_method = self.get_splitting_method()

@@ -15,7 +15,7 @@ import processing.fragment_rotation as fragment_rotation
 import processing.fragment_straightening as fragment_straightening
 import processing.fragment_orientation as fragment_orientation
 from models import SplittingMethod, ProjectSession, ImageFragment, RotationOption
-from src.models.parameters_enums import EdgePixelAttributionOption
+from src.models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
 from src.reconstruction_algorithms import run_evolution_cluster
 from src.reconstruction_algorithms import run_emd
 from src.ui.module_2_sidebar import SidebarFrameModule2
@@ -676,8 +676,18 @@ class MainWindow(ctk.CTk):
         self.run_in_background(work, on_done)
 
     def run_action_reconstructing(self):
-        # TODO: change that to suppprt other algorithms
-        image = run_emd(ProjectSession.extracted_fragments)
+        fragments = ProjectSession.extracted_fragments.copy()
+        method = self.sidebar.get_reconstruction_method()
+
+        match method:
+            case ReconstructingMethod.EMD:
+                image = run_emd(fragments)
+            case ReconstructingMethod.EVOLUTION:
+                image = run_evolution_cluster(fragments)
+            case _:
+                image = ProjectSession.pieces_on_background
+
+        ProjectSession.reconstructed_image = image
         self.render_image_on_ui(image)
 
     def save_action(self, obj):

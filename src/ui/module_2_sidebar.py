@@ -117,14 +117,14 @@ class SidebarFrameModule2(ctk.CTkFrame):
             command=self.reconstruct_parameters_show
         )
         self.reconstruct_opt_dropdown.grid(row=0, column=1, sticky="ew")
-        self.reconstruct_opt_dropdown.set(ReconstructingMethod.RECONSTRUCTING.value)
+        self.reconstruct_opt_dropdown.set(ReconstructingMethod.EMD.value)
 
         # Parameters for the selected splitting method
         self.dynamic_params_frame = ctk.CTkFrame(self.param_frame, fg_color="transparent")
         self.dynamic_params_frame.grid(row=2, column=0, columnspan=2, padx=10, pady=5, sticky="ew")
         self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
 
-        self.reconstruct_parameters_show(ReconstructingMethod.RECONSTRUCTING.value)
+        self.reconstruct_parameters_show(ReconstructingMethod.EMD.value)
 
         # Reset button
         self.reset_params_button = ctk.CTkButton(
@@ -210,3 +210,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
             self.run_button.configure(text="Run")
             self.save_button.grid()
         self.set_save_enabled(False)
+
+    def get_reconstruction_method(self):
+        """Retrieves the currently selected reconstruction method."""
+        return self.reconstruct_opt_dropdown.get()
