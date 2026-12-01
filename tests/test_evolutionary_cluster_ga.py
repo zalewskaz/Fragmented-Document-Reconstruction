@@ -18,16 +18,20 @@ class DummyFragment:
 
 def make_rect_fragment(width=120, height=160, has_text_lines=True, dark_stripe_row=None):
     """Creates a synthetic BGRA fragment with a rectangular mask and optional horizontal text lines."""
-    img = np.full((height, width, 4), 245, dtype=np.uint8)
-    img[:, :, 3] = 255  # full opacity
+    img = np.zeros((height, width, 4), dtype=np.uint8)
+    pad = min(10, width // 4, height // 4)
+
+    # Opaque paper region surrounded by a transparent border (alpha = 0)
+    img[pad : height - pad, pad : width - pad, :3] = 245
+    img[pad : height - pad, pad : width - pad, 3] = 255
 
     if has_text_lines:
-        # Horizontal dark stripes simulating text lines
-        for y in range(20, height - 20, 18):
-            img[y : y + 4, 15 : width - 15, :3] = 30
+        # Horizontal dark stripes simulating text lines inside the opaque region
+        for y in range(pad + 12, height - pad - 12, 18):
+            img[y : y + 4, pad + 10 : width - pad - 10, :3] = 30
 
-    if dark_stripe_row is not None and 0 <= dark_stripe_row < height:
-        img[dark_stripe_row : dark_stripe_row + 6, :, :3] = 20
+    if dark_stripe_row is not None and pad <= dark_stripe_row < height - pad:
+        img[dark_stripe_row : dark_stripe_row + 6, pad : width - pad, :3] = 20
 
     return DummyFragment(data=img)
 

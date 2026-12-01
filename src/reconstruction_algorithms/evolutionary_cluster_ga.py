@@ -749,7 +749,8 @@ def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_ed
         h, w = gray.shape
 
         binary_mask = (alpha > 127).astype(np.uint8)
-        contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        padded_mask = cv2.copyMakeBorder(binary_mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        contours, _ = cv2.findContours(padded_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
 
         if not contours:
             all_fragments_anchors.append([])
@@ -760,10 +761,10 @@ def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_ed
         else:
             text_angle = estimate_fragment_text_angle(frag.data)
 
-        main_contour = max(contours, key=cv2.contourArea)
+        main_contour = max(contours, key=cv2.contourArea) - 1
 
-        epsilon = epsilon * cv2.arcLength(main_contour, True)
-        poly = cv2.approxPolyDP(main_contour, epsilon, True).reshape(-1, 2)
+        approx_epsilon = epsilon * cv2.arcLength(main_contour, True)
+        poly = cv2.approxPolyDP(main_contour, approx_epsilon, True).reshape(-1, 2)
         num_vertices = len(poly)
 
         anchors = []
