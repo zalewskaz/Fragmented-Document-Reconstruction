@@ -1,2 +1,3 @@
 from .pairwise_matching import reconstruct_unrotated_strips
+from .evolutionary_cluster_ga import run_evolution_cluster
 from .emd_matching import run_emd

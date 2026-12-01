@@ -16,6 +16,7 @@ import processing.fragment_straightening as fragment_straightening
 import processing.fragment_orientation as fragment_orientation
 from models import SplittingMethod, ProjectSession, ImageFragment, RotationOption
 from src.models.parameters_enums import EdgePixelAttributionOption
+from src.reconstruction_algorithms import run_evolution_cluster
 from src.reconstruction_algorithms import run_emd
 from src.ui.module_2_sidebar import SidebarFrameModule2
 from src.utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
