@@ -162,6 +162,46 @@ class SidebarFrameModule2(ctk.CTkFrame):
         for widget in self.dynamic_params_frame.winfo_children():
             widget.destroy()
 
+        def add_boxed_section(parent, grid_row, title, specs, pad_last=True):
+            box = ctk.CTkFrame(
+                parent,
+                fg_color="transparent",
+                border_width=1,
+                border_color=("gray65", "gray35"),
+                corner_radius=8,
+            )
+            box.grid(row=grid_row, column=0, columnspan=2, pady=5, sticky="ew")
+            box.grid_columnconfigure(1, weight=1)
+
+            ctk.CTkLabel(
+                box,
+                text=title,
+                font=ctk.CTkFont(weight="bold"),
+            ).grid(row=0, column=0, columnspan=2, padx=8, pady=(5, 3), sticky="w")
+
+            for idx, (label_text, attr_name, start_val, min_val, max_val, step) in enumerate(specs, start=1):
+                # Larger bottom padding on the last item so it doesn't touch the frame border
+                bottom_pad = 10 if (pad_last and idx == len(specs)) else 2
+
+                ctk.CTkLabel(
+                    box,
+                    text=label_text,
+                ).grid(row=idx, column=0, padx=(8, 8), pady=(2, bottom_pad), sticky="w")
+
+                spinbox = CTkSpinbox(
+                    box,
+                    start_value=start_val,
+                    min_value=min_val,
+                    max_value=max_val,
+                    step=step,
+                )
+                spinbox.grid(row=idx, column=1, padx=(0, 8), pady=(2, bottom_pad), sticky="ew")
+                setattr(self, attr_name, spinbox)
+
+            return box
+
+        self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
+
         match reconstruction_mode:
             case ReconstructingMethod.EVOLUTION:
                 def set_spinbox_state(spinbox, state):
@@ -175,43 +215,6 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     state = "normal" if self.funkhouser_var.get() else "disabled"
                     set_spinbox_state(self.top_k_entry, state)
 
-                def add_boxed_section(parent, grid_row, title, specs):
-                    box = ctk.CTkFrame(
-                        parent,
-                        fg_color="transparent",
-                        border_width=1,
-                        border_color=("gray65", "gray35"),
-                        corner_radius=8,
-                    )
-                    box.grid(row=grid_row, column=0, columnspan=2, pady=5, sticky="ew")
-                    box.grid_columnconfigure(1, weight=1)
-
-                    ctk.CTkLabel(
-                        box,
-                        text=title,
-                        font=ctk.CTkFont(weight="bold"),
-                    ).grid(row=0, column=0, columnspan=2, padx=8, pady=(5, 3), sticky="w")
-
-                    for idx, (label_text, attr_name, start_val, min_val, max_val, step) in enumerate(specs, start=1):
-                        # Larger bottom padding on the last item so it doesn't touch the frame border
-                        bottom_pad = 10 if idx == len(specs) else 2
-
-                        ctk.CTkLabel(
-                            box,
-                            text=label_text,
-                        ).grid(row=idx, column=0, padx=(8, 8), pady=(2, bottom_pad), sticky="w")
-
-                        spinbox = CTkSpinbox(
-                            box,
-                            start_value=start_val,
-                            min_value=min_val,
-                            max_value=max_val,
-                            step=step,
-                        )
-                        spinbox.grid(row=idx, column=1, padx=(0, 8), pady=(2, bottom_pad), sticky="ew")
-                        setattr(self, attr_name, spinbox)
-
-                self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
                 row = 0
 
                 # --- Funkhouser pairwise pre-matching ---
@@ -290,6 +293,63 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     other_specs,
                 )
 
+            case ReconstructingMethod.EMD:
+                row = 0
+
+                # --- Frame 1: Performance-affecting parameters ---
+                emd_perf_specs = [
+                    ("Seeds per pair:", "emd_seeds_entry", 24, 4, 64, 4),
+                    ("EMD tolerance (eps ratio):", "emd_eps_ratio_entry", 0.028, 0.004, 0.08, 0.004),
+                ]
+                perf_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Parameters affecting execution time:",
+                    emd_perf_specs,
+                    pad_last=False,
+                )
+                cut_mode_row = len(emd_perf_specs) + 1
+                ctk.CTkLabel(
+                    perf_box,
+                    text="Cut mode:",
+                ).grid(row=cut_mode_row, column=0, padx=(8, 8), pady=(2, 10), sticky="w")
+
+                self.emd_cut_mode_dropdown = ctk.CTkOptionMenu(
+                    perf_box,
+                    values=["Auto", "Curved", "Straight"],
+                )
+                self.emd_cut_mode_dropdown.grid(row=cut_mode_row, column=1, padx=(0, 8), pady=(2, 10), sticky="ew")
+                self.emd_cut_mode_dropdown.set("Auto")
+                row += 1
+
+                # --- Frame 2: Other parameters ---
+                emd_other_specs = [
+                    ("Min seam length (px):", "emd_min_len_entry", 25.0, 5.0, 150.0, 5.0),
+                ]
+                other_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Other parameters:",
+                    emd_other_specs,
+                    pad_last=False,
+                )
+
+                self.emd_allow_blank_var = ctk.BooleanVar(value=False)
+                self.emd_allow_blank_checkbox = ctk.CTkCheckBox(
+                    other_box,
+                    text="Allow blank borders",
+                    variable=self.emd_allow_blank_var,
+                )
+                self.emd_allow_blank_checkbox.grid(row=2, column=0, columnspan=2, padx=8, pady=(4, 4), sticky="w")
+
+                self.emd_force_attach_var = ctk.BooleanVar(value=True)
+                self.emd_force_attach_checkbox = ctk.CTkCheckBox(
+                    other_box,
+                    text="Force attach remaining scraps",
+                    variable=self.emd_force_attach_var,
+                )
+                self.emd_force_attach_checkbox.grid(row=3, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w")
+
     def get_extraction_method(self) -> str:
         """Retrieves the currently selected ExtractionMethod value."""
         return self.extract_opt_dropdown.get()
@@ -351,12 +411,12 @@ class SidebarFrameModule2(ctk.CTkFrame):
         method = self.get_reconstruction_method()
         params = {}
 
+        def get_val(spinbox, cast_fn, default):
+            val = spinbox.get()
+            return cast_fn(val) if val is not None else default
+
         match method:
             case ReconstructingMethod.EVOLUTION.value:
-                def get_val(spinbox, cast_fn, default):
-                    val = spinbox.get()
-                    return cast_fn(val) if val is not None else default
-
                 params = {
                     "funkhouser": bool(self.funkhouser_var.get()),
                     "top_k": get_val(self.top_k_entry, int, 5),
@@ -377,6 +437,16 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     "w_color_diff": get_val(self.w_color_diff_entry, float, 1.5),
                     "w_cycle": get_val(self.w_cycle_entry, float, 6000.0),
                     "w_ink_match": get_val(self.w_ink_match_entry, float, 300.0),
+                }
+
+            case ReconstructingMethod.EMD.value:
+                params = {
+                    "cut_mode": self.emd_cut_mode_dropdown.get().lower(),
+                    "eps_ratio": get_val(self.emd_eps_ratio_entry, float, 0.028),
+                    "min_common_len": get_val(self.emd_min_len_entry, float, 25.0),
+                    "allow_blank_borders": bool(self.emd_allow_blank_var.get()),
+                    "force_attach_orphans": bool(self.emd_force_attach_var.get()),
+                    "seeds_per_pair": get_val(self.emd_seeds_entry, int, 24),
                 }
 
         return params

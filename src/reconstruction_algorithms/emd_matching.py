@@ -826,6 +826,7 @@ def find_longest_common_boundary(
     eps_ratio: float = 0.028,
     min_common_len: float = 25.0,
     allow_blank_borders: bool = False,
+    top_k: int = 24,
     pbar: tqdm | None = None
 ) -> tuple[float, np.ndarray | None]:
     """
@@ -833,7 +834,6 @@ def find_longest_common_boundary(
     (Liu et al. 2008), testing both the full grown arc and trimmed interior sub-arcs
     (to prevent sharp-corner over-expansion onto outer page borders).
     """
-    top_k = 24
     seeds = find_candidate_seeds(f1, f2, top_k=top_k, allow_blank_borders=allow_blank_borders)
 
     pts2_rev = f2.points[::-1]
@@ -1237,14 +1237,26 @@ def _extract_valid_fragments(fragments) -> list[ImageFragment]:
     return [f for f in list(fragments) if hasattr(f, "data") and isinstance(f.data, np.ndarray)]
 
 
-def run_emd(fragments: list[ImageFragment]) -> np.ndarray:
+def run_emd(
+    fragments: list[ImageFragment],
+    cut_mode: str = "auto",
+    eps_ratio: float = 0.028,
+    min_common_len: float = 25.0,
+    allow_blank_borders: bool = False,
+    force_attach_orphans: bool = True,
+    seeds_per_pair: int = 24,
+) -> np.ndarray:
     """
     Main entry point: assembles all BGRA ImageFragments into a single unified reconstruction
     tailored for text documents using:
       Pass 1: Liu et al. (2008) multiscale curvature + Partial EMD + 24px 1D text-row tangential lock.
       Pass 2: Straight interior text-cut matching + 24px 1D text-row lock.
-      Pass 3: Text-orientation-aware sliding ICP fallback so every fragment is attached.
+      Pass 3: Text-orientation-aware sliding ICP fallback for remaining unattached scraps.
     """
+    mode = cut_mode.lower().strip()
+    if mode not in ("auto", "curved", "straight"):
+        raise ValueError(f"Unknown cut_mode: {cut_mode!r}. Expected 'auto', 'curved', or 'straight'.")
+
     fragments_list = _extract_valid_fragments(fragments)
     if not fragments_list:
         return np.zeros((400, 400, 3), dtype=np.uint8)
@@ -1262,35 +1274,47 @@ def run_emd(fragments: list[ImageFragment]) -> np.ndarray:
     ]
 
     n = len(pieces)
-    seeds_per_pair = 24
-    total_steps = ((n - 1) ** 2) * seeds_per_pair
+    run_curved = mode in ("auto", "curved")
+    run_straight = mode in ("auto", "straight")
+    total_steps = ((n - 1) ** 2) * seeds_per_pair if run_curved else 1
 
     with tqdm(total=total_steps, desc="Reconstructing (EMD)") as pbar:
         # Pass 1: Curved & salient cuts via Partial EMD + 1D text-row tangential lock
-        pieces = _greedy_assembly_pass(
-            pieces,
-            lambda p1, p2, pbar=None: find_longest_common_boundary(
-                p1, p2, eps_ratio=0.028, min_common_len=25.0, allow_blank_borders=False, pbar=pbar
-            ),
-            pbar=pbar
-        )
+        if run_curved:
+            pieces = _greedy_assembly_pass(
+                pieces,
+                lambda p1, p2, pbar=None: find_longest_common_boundary(
+                    p1,
+                    p2,
+                    eps_ratio=eps_ratio,
+                    min_common_len=min_common_len,
+                    allow_blank_borders=allow_blank_borders,
+                    top_k=seeds_per_pair,
+                    pbar=pbar,
+                ),
+                pbar=pbar,
+            )
 
         # Pass 2: Straight interior cuts crossing printed text
-        if len(pieces) > 1:
+        if run_straight and len(pieces) > 1:
             pieces = _greedy_assembly_pass(
                 pieces,
                 lambda p1, p2, pbar=None: _find_best_straight_text_match(p1, p2),
-                pbar=None
+                pbar=None,
             )
 
-        # Pass 3: Force-attach any remaining pieces respecting text-line orientation & row phase
-        while len(pieces) > 1:
-            pieces.sort(key=lambda p: len(p.proc.points), reverse=True)
-            main_piece = pieces[0]
-            orphan_piece = pieces[1]
-            M_attach = _fallback_boundary_slide_alignment(main_piece.proc, orphan_piece.proc)
-            merged = merge_two_pieces(main_piece, orphan_piece, M_attach)
-            pieces = [merged] + pieces[2:]
+        # Pass 3: Force-attach any remaining pieces or keep only the largest assembled component
+        if len(pieces) > 1:
+            if force_attach_orphans:
+                while len(pieces) > 1:
+                    pieces.sort(key=lambda p: len(p.proc.points), reverse=True)
+                    main_piece = pieces[0]
+                    orphan_piece = pieces[1]
+                    M_attach = _fallback_boundary_slide_alignment(main_piece.proc, orphan_piece.proc)
+                    merged = merge_two_pieces(main_piece, orphan_piece, M_attach)
+                    pieces = [merged] + pieces[2:]
+            else:
+                pieces.sort(key=lambda p: int(np.count_nonzero(p.image_bgra[:, :, 3])), reverse=True)
 
         if pbar.n < pbar.total:
             pbar.update(pbar.total - pbar.n)
