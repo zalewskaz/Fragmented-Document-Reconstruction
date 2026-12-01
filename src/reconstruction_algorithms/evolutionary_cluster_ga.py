@@ -6,8 +6,7 @@ from tqdm import tqdm
 import math
 import copy
 import cv2
-from processing import orient_fragments, straighten_fragments
-from src.processing.background_arrange import pick_background_colour, DARK_BACKGROUND
+from processing import orient_fragments, straighten_fragments, pick_background_colour, DARK_BACKGROUND
 
 class FitnessEvaluator:
     def __init__(self, fragments, contour_anchors, width, height, scale_factor=4.0, 
