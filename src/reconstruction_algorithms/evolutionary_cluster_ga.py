@@ -409,7 +409,7 @@ def mutate_path(chromosome, contour_anchors, progress):
     temp = max(0.05, 1.0 - progress)
     
     # Structural Mutation: swap two fragments in the order
-    if random.random() < 0.4 * temp:
+    if num_genes >= 2 and random.random() < 0.4 * temp:
         idx1, idx2 = random.sample(range(num_genes), 2)
         
         mutated[idx1]['frag_idx'], mutated[idx2]['frag_idx'] = (
@@ -642,6 +642,7 @@ def crossover_path(parent1, parent2, contour_anchors):
 
         return child
 
+    if len(parent1) < 2: return copy.deepcopy(parent1), copy.deepcopy(parent2)
     return _build_child(parent1, parent2), _build_child(parent2, parent1)
 
 def estimate_fragment_text_angle(frag_data: np.ndarray):

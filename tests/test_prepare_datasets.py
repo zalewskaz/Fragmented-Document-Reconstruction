@@ -1,4 +1,6 @@
 import random
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -263,7 +265,11 @@ def run(monkeypatch, archives, out: Path):
 
 
 def contents(out: Path) -> dict[str, bytes]:
-    return {str(path.relative_to(out)): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    return {
+            path.relative_to(out).as_posix(): path.read_bytes()
+            for path in out.rglob("*")
+            if path.is_file()
+        }
 
 
 def test_script_makes_all_the_sets(monkeypatch, tmp_path, archives):
@@ -295,3 +301,12 @@ def test_script_never_overwrites_the_sets(monkeypatch, tmp_path, archives, folde
     with pytest.raises(SystemExit):
         run(monkeypatch, archives, tmp_path / "out")
     assert contents(tmp_path / "out") == {f"{folder}/page.png": b"old"}
+
+
+def test_script_starts_the_way_the_readme_says():
+    """Outside of pytest the main folder of the repository isn't on the path, so the imports can fail only there."""
+    script = Path(prepare_datasets.__file__)
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"], cwd=script.parent.parent, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
