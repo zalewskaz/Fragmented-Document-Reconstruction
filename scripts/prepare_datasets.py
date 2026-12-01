@@ -82,13 +82,13 @@ def page_hash(page: np.ndarray) -> np.ndarray:
     """
     A short "fingerprint" of a page (difference hash, dHash), used for finding near copies.
 
-    1. The page is shrunk to 17 x 16 pixels, so only the layout of dark and light areas is left. Single letters, noise
-       and the resolution of the scan hardly matter then.
+    1. The page is shrunk to 17 x 16 pixels, so only the layout of dark and light areas is left. The resolution and
+       the contrast of the scan hardly matter then.
     2. In every row each pixel is compared with the one to the left of it: 1 if it's brighter, 0 if not.
        17 pixels in a row give 16 comparisons, so 16 rows give 16 * 16 = 256 bits.
 
     Example of a part of a row: brightness 200, 120, 150, 150 gives bits 0 (darker), 1 (brighter), 0 (the same).
-    Two scans of the same page have nearly the same bits, different pages differ in many of them.
+    Copies of the same page have nearly the same bits, different pages differ in many of them.
     """
     small = cv2.resize(page, (17, 16), interpolation=cv2.INTER_AREA).astype(int)
     return (small[:, 1:] > small[:, :-1]).ravel()
