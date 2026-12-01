@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from src.utils.io import VALID_EXTENSIONS
+from utils.io import VALID_EXTENSIONS
 
 # share of dark pixels, counted after a negative has been inverted: below 0.5% a page is nearly blank, above 40%
 # nearly black
