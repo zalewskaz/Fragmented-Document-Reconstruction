@@ -15,3 +15,8 @@ Thumbs.db
 
 # vs code setup
 .vscode/*
+
+# pages for training the network (see scripts/prepare_datasets.py)
+data/archives/
+data/train_docs/
+data/final_test/
