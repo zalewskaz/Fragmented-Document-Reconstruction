@@ -82,29 +82,29 @@ class SidebarFrameModule2(ctk.CTkFrame):
             text_color="white",
             font=ctk.CTkFont(size=18, weight="bold"),
         )
-        self.title.grid(row=0, column=0, padx=10, pady=10)
+        self.title.grid(row=0, column=0, columnspan=2, padx=10, pady=10)
 
         # Parameters menu
-        self.param_frame = ctk.CTkFrame(frame) 
-        self.param_frame.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
+        self.param_frame = ctk.CTkFrame(frame)
+        self.param_frame.grid(row=1, column=0, columnspan=2, padx=20, pady=6, sticky="ew")
         self.param_frame.grid_columnconfigure((0, 1), weight=1)
 
         self.param_label = ctk.CTkLabel(
-            self.param_frame, 
+            self.param_frame,
             text="Select parameters",
             text_color="white",
             font=ctk.CTkFont(size=14, weight="bold"),
         )
-        self.param_label.grid(row=0, column=0, columnspan=2, padx=10, pady=10)
+        self.param_label.grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4))
 
         # Reconstructing mode selection
         # TODO: optionally change into two dropdowns
         self.reconstruct_opt_container = ctk.CTkFrame(self.param_frame, fg_color="transparent")
-        self.reconstruct_opt_container.grid(row=1, column=0, columnspan=2, padx=20, pady=10, sticky="ew")
+        self.reconstruct_opt_container.grid(row=1, column=0, columnspan=2, padx=15, pady=5, sticky="ew")
         self.reconstruct_opt_container.grid_columnconfigure(1, weight=1)
 
         self.reconstruct_opt_label = ctk.CTkLabel(
-            self.reconstruct_opt_container, 
+            self.reconstruct_opt_container,
             text="Reconstructing method:"
         )
         self.reconstruct_opt_label.grid(row=0, column=0, padx=(0, 10))
@@ -116,7 +116,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
             values=reconstruct_methods,
             command=self.reconstruct_parameters_show
         )
-        self.reconstruct_opt_dropdown.grid(row=0, column=1, columnspan=2, sticky="ew")
+        self.reconstruct_opt_dropdown.grid(row=0, column=1, sticky="ew")
         self.reconstruct_opt_dropdown.set(ReconstructingMethod.RECONSTRUCTING.value)
 
         # Parameters for the selected splitting method
@@ -128,28 +128,28 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
         # Reset button
         self.reset_params_button = ctk.CTkButton(
-            self.param_frame, 
-            text="Reset", 
+            self.param_frame,
+            text="Reset",
             command=self.reset_params_action
         )
-        self.reset_params_button.grid(row=3, column=0, padx=20, pady=10, columnspan=2)
+        self.reset_params_button.grid(row=3, column=0, columnspan=2, padx=20, pady=(5, 10))
 
         # Run button
         self.run_button = ctk.CTkButton(
-                    self, 
-                    text="Run", 
-                    command=cmd_run
-                )
-        self.run_button.grid(row=5, column=0, padx=20, pady=10)
+            frame,
+            text="Run",
+            command=cmd_run
+        )
+        self.run_button.grid(row=2, column=0, columnspan=2, padx=20, pady=6)
 
         # Save button - only in single mode, greyed out until there's a result to save
         self.save_button = ctk.CTkButton(
-            self,
+            frame,
             text="Save",
             command=cmd_save,
             state="disabled",
         )
-        self.save_button.grid(row=6, column=0, padx=20, pady=10)
+        self.save_button.grid(row=3, column=0, columnspan=2, padx=20, pady=6)
 
     def reconstruct_parameters_show(self, reconstructing_mode_str):
         pass
