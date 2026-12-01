@@ -26,6 +26,7 @@ class CTkSpinbox(ctk.CTkFrame):
         self.max_value = max_value
         self.command = command
         self.default_start = start_value
+        self.is_float = isinstance(step, float) or isinstance(start_value, float)
 
         self.grid_columnconfigure((0, 2), weight=0)
         self.grid_columnconfigure(1, weight=1)
@@ -42,7 +43,7 @@ class CTkSpinbox(ctk.CTkFrame):
             self, width=50, height=28, border_width=0, justify="center"
         )
         self.entry.grid(row=0, column=1, padx=3, pady=3, sticky="ew")
-        self.entry.insert(0, str(start_value))
+        self.entry.insert(0, self._format(start_value))
 
         self.entry.bind("<KeyRelease>", self._on_key_release)
         self.entry.bind("<Return>", self._validate_entry)
@@ -54,6 +55,12 @@ class CTkSpinbox(ctk.CTkFrame):
             command=self._increment
         )
         self.btn_plus.grid(row=0, column=2, padx=(0, 3), pady=3)
+
+    def _parse(self, text):
+        return float(text) if self.is_float else int(text)
+
+    def _format(self, value):
+        return str(round(float(value), 6)) if self.is_float else str(int(value))
 
     def _trigger_command(self):
         """
@@ -85,7 +92,7 @@ class CTkSpinbox(ctk.CTkFrame):
         if self.entry.get().strip() == "":
             return
         try:
-            val = int(self.entry.get())
+            val = self._parse(self.entry.get())
             if self.min_value is not None and val < self.min_value:
                 val = self.min_value
             elif self.max_value is not None and val > self.max_value:
@@ -105,7 +112,7 @@ class CTkSpinbox(ctk.CTkFrame):
         if self.entry.get().strip() == "":
             return self.default_start
         try:
-            return int(self.entry.get())
+            return self._parse(self.entry.get())
         except ValueError:
             return self.default_start
 
@@ -144,7 +151,7 @@ class CTkSpinbox(ctk.CTkFrame):
         """
 
         try:
-            return int(self.entry.get())
+            return self._parse(self.entry.get())
         except ValueError:
             return None
 
@@ -159,11 +166,11 @@ class CTkSpinbox(ctk.CTkFrame):
 
         self.entry.delete(0, ctk.END)
         if self.min_value is not None and value < self.min_value:
-            self.entry.insert(0, str(self.min_value))
+            self.entry.insert(0, self._format(self.min_value))
         elif self.max_value is not None and value > self.max_value:
-            self.entry.insert(0, str(self.max_value))
+            self.entry.insert(0, self._format(self.max_value))
         else:
-            self.entry.insert(0, str(value))
+            self.entry.insert(0, self._format(value))
             
         if trigger:
             self._trigger_command()
