@@ -5,9 +5,10 @@ from ortools.constraint_solver import routing_enums_pb2, pywrapcp
 from collections.abc import Callable
 from functools import partial
 
-def count_left_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int = 30) -> int:
+
+def count_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int = 30, edge = "left") -> int:
     """
-    Counts contiguous blank columns starting from the left edge.
+    Counts contiguous blank columns starting from the chosen edge (left by default).
     A column is blank if very few pixels differ significantly from the column's base color.
     """
     gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY)
@@ -19,7 +20,10 @@ def count_left_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int
     noise_tolerance = h * 0.05 
     
     for col_idx in range(w):
-        col_data = gray[:, col_idx]
+        if edge == "left": 
+            col_data = gray[:, col_idx]
+        else:
+            col_data = gray[:, w-1-col_idx]
         
         # calculate the base background color of this specific column
         col_median = np.median(col_data)
@@ -36,18 +40,27 @@ def count_left_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int
             
     return blank_count
 
-def find_best_anchor_idx(processed_fragments: list[dict]):
+
+def find_best_anchor_idx(processed_fragments: list[dict], edge = "left", excluded_idx = -1):
     best_anchor_idx = 0
     max_blank_cols = -1
-
+    
     for i, pf in enumerate(processed_fragments):
+        if i == excluded_idx: # do not consider excluded piece
+            continue
+        
         # count how many contiguous background-color columns exist starting from the left edge
-        blank_cols = count_left_blank_columns(pf['cropped_data']) 
+        blank_cols = count_blank_columns(pf['cropped_data'], edge = edge) 
         if blank_cols > max_blank_cols:
             max_blank_cols = blank_cols
             best_anchor_idx = i
 
-    return best_anchor_idx
+    is_good_anchor = True
+    if max_blank_cols <= 5:
+        False
+    
+    return best_anchor_idx, is_good_anchor
+
 
 def blur_fragment_preserve_alpha(
     bgra_data: np.ndarray,
@@ -84,6 +97,7 @@ def blur_fragment_preserve_alpha(
 
     return result
 
+
 def score_edges_equal_values(left_frag: dict, right_frag: dict) -> float:
     """
     Scores compatibility of attaching right_frag to the right of left_frag
@@ -93,15 +107,16 @@ def score_edges_equal_values(left_frag: dict, right_frag: dict) -> float:
     edge2 = right_frag['left_chain']
     return float(np.sum((edge1 - edge2) ** 2))
 
+
 def score_edges_with_blur(
     left_frag: dict,
     right_frag: dict,
-    weight_blurred: float = 0.5
+    blur_weight: float = 0.5
 ) -> float:
     """
     Scores compatibility of attaching right_frag to the right of left_frag
     using a weighted sum of blurred and unblurred edge differences.
-    weight_blurred should be between 0.0 and 1.0.
+    blur_weight should be between 0.0 and 1.0.
     """
     edge1 = left_frag['right_chain']
     edge2 = right_frag['left_chain']
@@ -110,20 +125,101 @@ def score_edges_with_blur(
 
     unblurred_score = np.sum((edge1 - edge2) ** 2)
     blurred_score = np.sum((edge1_blurred - edge2_blurred) ** 2)
-    return float(weight_blurred * blurred_score + (1.0 - weight_blurred) * unblurred_score)
+    return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
+
 
 def reconstruct_append_from_left(
         processed_fragments: list[dict],
         score_function: Callable[[dict, dict], float] = score_edges_with_blur
     ) -> np.ndarray:
     # find the true left edge (most blank lines on the left)    
-    best_anchor_idx = find_best_anchor_idx(processed_fragments)
+    best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
+    assembled = [processed_fragments.pop(best_anchor_idx)]
 
     # we maintain a growing list of assembled pieces, starting with the first one,
     # and attach the best matching piece to its right side until all are used
+    
+    unmatched = processed_fragments
 
-    # start with the piece with most blank lines on the left
+    while unmatched:
+        best_match_score = float('inf')
+        best_match_idx = -1
+        
+        for i, cand in enumerate(unmatched):
+            score = score_function(assembled[-1], cand)
+            
+            if score < best_match_score:
+                best_match_score = score
+                best_match_idx = i
+                
+        # remove the best candidate from unmatched and add it to our assembled list
+        best_candidate = unmatched.pop(best_match_idx)
+        
+        assembled.append(best_candidate)
+
+    # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
+    # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
+    images_to_combine = [item['cropped_data'] for item in assembled]
+    reconstructed_image = np.hstack(images_to_combine)
+
+    return reconstructed_image
+
+
+def reconstruct_append_from_right(
+        processed_fragments: list[dict],
+        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+    ) -> np.ndarray:
+    # find the true right edge (most blank lines on the right)
+    best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "right")
     assembled = [processed_fragments.pop(best_anchor_idx)]
+
+    # we maintain a growing list of assembled pieces, starting with the first one,
+    # and attach the best matching piece to its right side until all are used
+    
+    unmatched = processed_fragments
+
+    while unmatched:
+        best_match_score = float('inf')
+        best_match_idx = -1
+        
+        for i, cand in enumerate(unmatched):
+            score = score_function(cand, assembled[0])
+            
+            if score < best_match_score:
+                best_match_score = score
+                best_match_idx = i
+                
+        # remove the best candidate from unmatched and add it to our assembled list
+        best_candidate = unmatched.pop(best_match_idx)
+        
+        assembled.insert(0, best_candidate)
+
+    # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
+    # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
+    images_to_combine = [item['cropped_data'] for item in assembled]
+    reconstructed_image = np.hstack(images_to_combine)
+
+    return reconstructed_image
+
+
+def reconstruct_append_from_both_sides(
+        processed_fragments: list[dict],
+        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+    ) -> np.ndarray:
+    
+    # find the true left edge (most blank lines on the left)    
+    best_left_anchor_idx, is_good_left_anchor = find_best_anchor_idx(processed_fragments, edge = "left")
+    assembled_left = [processed_fragments.pop(best_left_anchor_idx)]
+
+    # find the true right edge
+    best_right_anchor_idx, is_good_right_anchor = find_best_anchor_idx(processed_fragments, edge = "right")
+    assembled_right = [processed_fragments.pop(best_right_anchor_idx)]
+
+    # we maintain two growing lists of assembled pieces (first from left, second from right)
+    # we calculate the best-attachment score for each side; we choose the one with a better score
+    # we attach the best matching piece to its side in order to grow the assembled fragment
+    # this is done until all pieces are used
+    
     unmatched = processed_fragments
 
     while unmatched:
@@ -132,23 +228,32 @@ def reconstruct_append_from_left(
         attach_to_left = False
         
         for i, cand in enumerate(unmatched):
-            score = score_function(assembled[-1], cand)
+            score_left = score_function(assembled_left[-1], cand)
+            score_right = score_function(cand, assembled_right[0])
+
+            if score_left < score_right:
+                curr_score = score_left
+                curr_attach_left = True
+            else:
+                curr_score = score_right
+                curr_attach_left = False
             
-            if score < best_match_score:
-                best_match_score = score
+            if curr_score < best_match_score:
+                best_match_score = curr_score
                 best_match_idx = i
-                attach_to_left = False
+                attach_to_left = curr_attach_left
                 
         # remove the best candidate from unmatched and add it to our assembled list
         best_candidate = unmatched.pop(best_match_idx)
         
         if attach_to_left:
-            assembled.insert(0, best_candidate)
+            assembled_left.append(best_candidate)
         else:
-            assembled.append(best_candidate)
+            assembled_right.insert(0, best_candidate)
 
     # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
     # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
+    assembled = assembled_left + assembled_right
     images_to_combine = [item['cropped_data'] for item in assembled]
     reconstructed_image = np.hstack(images_to_combine)
 
@@ -268,12 +373,12 @@ def reconstruct_atsp_ortools(
                     score_function(processed_fragments[i], processed_fragments[j])
                 ))
 
-    # Optional: force the leftmost strip to be the anchor
+    # Optional: force left anchor instead of using dummy
     if use_anchor:
-        anchor_idx = find_best_anchor_idx(processed_fragments)
+        left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
         big_cost = int(cost_matrix.max()) * n + 1
         for j in range(n):
-            if j != anchor_idx:
+            if j != left_anchor_idx:
                 cost_matrix[dummy_idx, j] = big_cost
 
     # Set up OR-Tools routing model (1 vehicle starting/ending at dummy_idx)
@@ -315,10 +420,12 @@ def reconstruct_atsp_ortools(
     images_to_combine = [processed_fragments[i]['cropped_data'] for i in order]
     return np.hstack(images_to_combine)
 
-def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach = "ortools", score = "blur"):
+def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach = "ortools", score = "blur", **kwargs):
     # dont handle empty fragment list
     if not fragments_list:
         return None
+
+    blur_weight = kwargs.get('blur_weight', 0.5)
     
     # 1. extract edge data for each fragment
     # for each fragment we extract (for each of 2 side borders) a chain of pixel brightnesses
@@ -376,13 +483,17 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
             reconstruction_function = reconstruct_best_matches_recursively
         case "append_left":
             reconstruction_function = reconstruct_append_from_left
+        case "append_right":
+            reconstruction_function = reconstruct_append_from_right
+        case "append_both":
+            reconstruction_function = reconstruct_append_from_both_sides
         case _:
             print("Unknown approach. Defaulting to append from left.")
             reconstruction_function = reconstruct_append_from_left
 
     match score:
         case "blur":
-            score_function = score_edges_with_blur
+            score_function = partial(score_edges_with_blur, blur_weight=blur_weight)
         case "exact_match":
             score_function = score_edges_equal_values
         case _:
