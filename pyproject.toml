@@ -9,6 +9,7 @@ dependencies = [
     "pillow>=9.0.0",
     "pytesseract>=0.3.10",
     "scipy>=1.18.1",
+    "tqdm>=4.66.0",
 ]
 
 [dependency-groups]
