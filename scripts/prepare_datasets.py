@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from utils.io import VALID_EXTENSIONS
+from src.utils.io import VALID_EXTENSIONS
 
 # share of dark pixels, counted after a negative has been inverted: below 0.5% a page is nearly blank, above 40%
 # nearly black
@@ -110,8 +110,10 @@ class Chooser:
         self.evaluation_names, self.hashes = set(), []
         for path in evaluation_folder.glob("*"):
             if path.suffix.lower() in VALID_EXTENSIONS:
-                self.evaluation_names.add(document_name(path))
-                self.hashes.append(page_hash(dark_on_light(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))))
+                page = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_GRAYSCALE)
+                if page is not None:
+                    self.evaluation_names.add(document_name(path))
+                    self.hashes.append(page_hash(dark_on_light(page)))
         self.reasons = collections.Counter()  # how many pages were taken and left out, for the report
 
     def takes(self, name: str, data: bytes) -> bool:
