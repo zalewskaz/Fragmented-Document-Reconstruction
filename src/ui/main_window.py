@@ -13,14 +13,12 @@ import processing.fragment_extractor as fragment_extractor
 import processing.background_arrange as background_arrange
 import processing.fragment_rotation as fragment_rotation
 import processing.fragment_straightening as fragment_straightening
-import processing.fragment_orientation as fragment_orientation
 from models import SplittingMethod, ProjectSession, ImageFragment, RotationOption
-from src.models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
-from src.reconstruction_algorithms import run_evolution_cluster
-from src.reconstruction_algorithms import run_emd
-from src.reconstruction_algorithms import run_pairwise
-from src.ui.module_2_sidebar import SidebarFrameModule2
-from src.utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
+from models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
+from reconstruction_algorithms import run_emd, run_evolution_cluster, run_rectangles, run_pairwise
+from reconstruction_algorithms.nn_models import default_device, load_edge_model
+from ui.module_2_sidebar import SidebarFrameModule2
+from utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
 from ui.module_1_sidebar import SidebarFrameModule1
 
 # params
@@ -28,9 +26,9 @@ STATUS_HIDE_AFTER_MS = 5000
 CHECK_MESSAGES_EVERY_MS = 50  # how often the UI thread checks for messages from the worker thread
 STOPPING_MESSAGE_DELAY_MS = 300  # "Stopping..." is shown only if stopping takes longer than this
 RED = (0, 0, 255, 255)  # BGRA
-YELLOW = (0, 255, 255, 255)
 SELECT_SAVE_LOCATION = "Select Save Location"
 CHANGE_SAVE_LOCATION = "Change Save Location"
+EDGE_WEIGHTS_PATH = Path(__file__).resolve().parent.parent.parent / "weights" / "edge.pt"
 
 
 class ProcessingStopped(Exception):
@@ -80,6 +78,7 @@ class MainWindow(ctk.CTk):
         self.save_location_path = None
         self.current_image_display = None
         self.mask_settings = None
+        self.edge_model = None  # the network of the rectangles method, loaded when it's used for the first time
 
         # messages from the worker thread to the UI thread, e.g. ("done", result) or ("warning", text);
         # the worker thread can't change the window itself, so it puts messages here
@@ -208,7 +207,7 @@ class MainWindow(ctk.CTk):
             self.sidebar = SidebarFrameModule1(master=self, cmd_preview_split=self.preview_split_action, cmd_run=self.run_action_splitting, cmd_save=self.save_action_module_1, cmd_stop=self.stop_action, warning_callback=self.show_warning, stop_callback=self.stop_event.is_set)
             self.sidebar.grid(row=1, column=1, sticky="nsew")
         elif view_name == "Module 2: Assembler":
-            self.sidebar = SidebarFrameModule2(master=self, cmd_run_extract=self.run_action_extract, cmd_straighten=self.straighten_action, cmd_run_reconstruct=self.run_action_reconstructing, cmd_save=self.save_action_module_2)
+            self.sidebar = SidebarFrameModule2(master=self, cmd_run_extract=self.run_action_extract, cmd_straighten=self.straighten_action, cmd_run_reconstruct=self.run_action_reconstructing, cmd_save=self.save_action_module_2, cmd_stop=self.stop_action)
             self.sidebar.grid(row=1, column=1, sticky="nsew")
             if ProjectSession.pieces_on_background is not None:
                 ProjectSession.original_image = ProjectSession.pieces_on_background
@@ -462,48 +461,6 @@ class MainWindow(ctk.CTk):
 
         self.run_in_background(work, on_done)
 
-    def fragment_image(self, image: np.ndarray, mask: np.ndarray, edge_pixel_option: str,
-                       rotation_option: str, stop_callback=None) -> tuple[list[ImageFragment], np.ndarray]:
-        """
-        Executes the full fragmentation pipeline on a single image: cuts the image into pieces, rotates them (if such option is selected) and scatters them on a background.
-
-        It doesn't read anything from the UI and doesn't change ProjectSession, so it can run in the worker thread.
-
-        Args:
-            image (np.ndarray): The original source image matrix.
-            mask (np.ndarray): The binary cut mask.
-            edge_pixel_option (str): The selected EdgePixelAttributionOption value.
-            rotation_option (str): The selected RotationOption value.
-            stop_callback (callable, optional): Function returning True if the user pressed Stop - checked between the steps.
-
-        Returns:
-            tuple[list[ImageFragment], np.ndarray]: The fragments and the finalized, composited image of the scattered fragments.
-
-        Raises:
-            ProcessingStopped: If the user pressed Stop.
-        """
-
-        height, width = image.shape[:2]
-
-        # cut the image into pieces along the mask lines
-        fragments_list = image_splitter.split_image(image, mask, edge_pixel_option)
-        raise_if_stopped(stop_callback)
-
-        # rotate pieces according to the selected dropdown option
-        if rotation_option == RotationOption.ROTATION_RANDOM.value:
-            fragments_list = fragment_rotation.rotate_fragments_randomly(fragments_list)
-        elif rotation_option == RotationOption.ROTATION_90DEG.value:
-            fragments_list = fragment_rotation.rotate_fragments_90deg(fragments_list)
-        elif rotation_option == RotationOption.ROTATION_180DEG.value:
-            fragments_list = fragment_rotation.rotate_fragments_180deg(fragments_list)
-        raise_if_stopped(stop_callback)
-
-        # scatter the pieces on a background that contrasts with the document
-        bg_colour = background_arrange.pick_background_colour(image)
-        pieces_on_background = background_arrange.arrange_on_background(height, width, fragments_list, bg_colour)
-
-        return fragments_list, pieces_on_background
-
     def run_action_splitting(self):
         """
         Executes the fragmentation task based on the current UI parameters.
@@ -549,7 +506,7 @@ class MainWindow(ctk.CTk):
                 if result_mask is None:
                     result_mask = mask_generator.generate_mask(current_method, height, width, **dynamic_params)
                     raise_if_stopped(stop_callback)
-                fragments, pieces_on_background = self.fragment_image(image, result_mask, edge_pixel_option,
+                fragments, pieces_on_background = image_splitter.fragment_image(image, result_mask, edge_pixel_option,
                                                                       rotation_option, stop_callback)
                 raise_if_stopped(stop_callback)
                 return result_mask, fragments, pieces_on_background
@@ -616,19 +573,20 @@ class MainWindow(ctk.CTk):
 
         def on_done(result):
             ProjectSession.extraction_mask, preview, ProjectSession.extracted_fragments = result
+            ProjectSession.reconstructed_image = None
             self.render_image_on_ui(preview)
             self.sidebar.set_reconstruct_enabled(True)
+            self.sidebar.set_save_enabled(False)
 
         self.run_in_background(work, on_done)
 
     def straighten_action(self):
         """
-        Straightens the extracted fragments, turns them so their text is upright and shows them arranged in rows.
+        Straightens the extracted fragments and shows them arranged in rows.
 
-        Rectangular fragments are rotated so their sides are horizontal and vertical, then turned by a multiple
-        of 90 degrees based on OCR; the ones without any readable words are shown in a yellow frame.
-        The other shapes are shown unchanged, in a red frame. The result is only a preview - nothing is
-        saved in ProjectSession. The computations run in the worker thread.
+        Rectangular fragments are rotated so their sides are horizontal and vertical, the other shapes are shown
+        unchanged, in a red frame. The result is only a preview - nothing is saved in ProjectSession.
+        The computations run in the worker thread.
         """
         if not ProjectSession.extracted_fragments:
             messagebox.showwarning("No Fragments", "Extract the fragments first (Show fragment borders).")
@@ -636,40 +594,24 @@ class MainWindow(ctk.CTk):
 
         # read everything from the UI before starting the worker thread
         fragments = list(ProjectSession.extracted_fragments)
+        background = source_background(ProjectSession.original_image)
         stop_callback = self.stop_event.is_set
 
         def work():
             results = fragment_straightening.straighten_fragments(fragments, stop_callback=stop_callback)
             raise_if_stopped(stop_callback)
 
-            # only the rectangles can be oriented - they're the only ones straightened up to a multiple of 90 degrees
-            rectangles = [fragment for fragment, is_rectangle in results if is_rectangle]
-            oriented = iter(fragment_orientation.orient_fragments(rectangles, stop_callback=stop_callback))
-            raise_if_stopped(stop_callback)
-
-            shown = []  # (fragment, frame colour or None)
-            for fragment, is_rectangle in results:
+            preview, positions = background_arrange.arrange_in_rows([fragment for fragment, _ in results], background)
+            for (x, y, w, h), (_, is_rectangle) in zip(positions, results):
                 if not is_rectangle:
-                    shown.append((fragment, RED))
-                else:
-                    fragment, orientation_known = next(oriented)
-                    shown.append((fragment, None if orientation_known else YELLOW))
+                    cv2.rectangle(preview, (x - 3, y - 3), (x + w + 2, y + h + 2), RED, 3)
 
-            preview, positions = background_arrange.arrange_in_rows([fragment for fragment, _ in shown])
-            for (x, y, w, h), (_, colour) in zip(positions, shown):
-                if colour is not None:
-                    cv2.rectangle(preview, (x - 3, y - 3), (x + w + 2, y + h + 2), colour, 3)
-
-            not_rectangles = sum(colour == RED for _, colour in shown)
-            no_text = sum(colour == YELLOW for _, colour in shown)
-            return preview, len(results), not_rectangles, no_text
+            return preview, len(results), sum(not is_rectangle for _, is_rectangle in results)
 
         def on_done(result):
-            preview, total, not_rectangles, no_text = result
+            preview, total, not_rectangles = result
             self.render_image_on_ui(preview)
             status = f"Straightened {total - not_rectangles} of {total} fragments."
-            if no_text:
-                status += f" No text to orient by (yellow frame): {no_text}."
             if not_rectangles:
                 status += f" Not rectangular (shown unchanged, in a red frame): {not_rectangles}."
             self.set_status(status)
@@ -677,22 +619,53 @@ class MainWindow(ctk.CTk):
         self.run_in_background(work, on_done)
 
     def run_action_reconstructing(self):
-        fragments = ProjectSession.extracted_fragments.copy()
+        """
+        Puts the extracted fragments together with the selected method and shows the result.
+
+        The computations run in the worker thread. Only the rectangles method can be interrupted by Stop at once -
+        the others run to the end and then their result is discarded.
+        """
+        if not ProjectSession.extracted_fragments:
+            messagebox.showwarning("No Fragments", "Extract the fragments first (Show fragment borders).")
+            return
+
+        # read everything from the UI before starting the worker thread
+        fragments = list(ProjectSession.extracted_fragments)
         method = self.sidebar.get_reconstruction_method()
         params = self.sidebar.get_reconstruct_parameters()
+        background = source_background(ProjectSession.original_image)
+        stop_callback = self.stop_event.is_set
 
-        match method:
-            case ReconstructingMethod.EMD:
-                image = run_emd(fragments)
-            case ReconstructingMethod.EVOLUTION:
-                image = run_evolution_cluster(fragments, **params)
-            case ReconstructingMethod.PAIRWISE:
-                image = run_pairwise(fragments, **params)
-            case _:
-                image = ProjectSession.pieces_on_background
+        def work():
+            match method:
+                case ReconstructingMethod.EMD:
+                    image, fragments_in_reconstructed = run_emd(fragments, **params)
+                case ReconstructingMethod.EVOLUTION:
+                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, **params)
+                case ReconstructingMethod.PAIRWISE:
+                    image, fragments_in_reconstructed = run_pairwise(fragments, **params)
+                case ReconstructingMethod.RECTANGLES:
+                    device = default_device()
+                    if self.edge_model is None:
+                        if not EDGE_WEIGHTS_PATH.is_file():
+                            raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
+                        self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+                    image, fragments_in_reconstructed = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
+                                           stop_callback=stop_callback, **params)
+                case _:
+                    image, fragments_in_reconstructed = ProjectSession.pieces_on_background, ProjectSession.extracted_fragments
+            raise_if_stopped(stop_callback)
+            return image, fragments_in_reconstructed
 
-        ProjectSession.reconstructed_image = image
-        self.render_image_on_ui(image)
+        def on_done(result):
+            image, fragments_in_reconstructed = result
+            ProjectSession.reconstructed_image = image
+            ProjectSession.fragments_in_reconstructed = fragments_in_reconstructed
+            self.render_image_on_ui(image)
+            self.sidebar.set_save_enabled(True)
+            self.set_status(f"Reconstructed with {method}.")
+
+        self.run_in_background(work, on_done)
 
     def save_action(self, obj):
         """
@@ -702,7 +675,7 @@ class MainWindow(ctk.CTk):
             obj (np.ndarray): Image to save
         """
 
-        if ProjectSession.pieces_on_background is None:
+        if obj is None:
             return
 
         if not self.ensure_save_location():
@@ -776,7 +749,7 @@ class MainWindow(ctk.CTk):
                     if index == 1:
                         mask_of_first = mask
 
-                    image_fragments, image_result = self.fragment_image(image, mask, edge_pixel_option,
+                    image_fragments, image_result = image_splitter.fragment_image(image, mask, edge_pixel_option,
                                                                         rotation_option, stop_callback)
                     raise_if_stopped(stop_callback)
                     save_image_as_png(save_dir, path, image_result)
@@ -825,6 +798,14 @@ class MainWindow(ctk.CTk):
             self.messages.put(("warning", message))
             return
         messagebox.showwarning("Time limit reached", message)
+
+
+def source_background(image: np.ndarray) -> tuple[int, int, int, int]:
+    """The colour of the background the fragments lie on (BGRA), so the results are shown on the same one."""
+    colour = fragment_extractor.border_median_colour(image)
+    if len(colour) == 1:
+        colour = colour * 3
+    return colour[0], colour[1], colour[2], 255
 
 
 def draw_preview_lines(image: np.ndarray, mask: np.ndarray) -> np.ndarray:

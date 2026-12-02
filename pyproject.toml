@@ -1,16 +1,19 @@
 [project]
 name = "fragmented-document-reconstruction"
 version = "0.1.0"
-requires-python = ">=3.12"
+# onnxruntime (needed by rapidocr) has no packages for Python 3.15 yet
+requires-python = ">=3.12,<3.15"
 dependencies = [
     "customtkinter>=5.2.0",
     "numpy>=1.24.0",
-    "onnxruntime<1.20",
+    "onnxruntime>=1.20",
     "opencv-python>=4.7.0",
     "ortools>=9.15.6755",
     "pillow>=9.0.0",
-    "rapidocr>=3.10.0",
+    # fragment_orientation uses parts of rapidocr that may change in a newer version
+    "rapidocr>=3.10,<3.11",
     "scipy>=1.18.1",
+    "torch>=2.15.0",
     "tqdm>=4.66.0",
 ]
 
@@ -23,5 +26,15 @@ dev = [
 pythonpath = ["src"]
 testpaths = ["tests"]
 
+# the default version for Linux has about 3 GB of libraries for NVIDIA cards
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv]
-exclude-dependencies = ["opencv-python-headless"]
+# rapidocr asks for opencv-python-headless; with opencv-python both would install the same cv2 package
+override-dependencies = ["opencv-python-headless; sys_platform == 'never'"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

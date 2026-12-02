@@ -1,10 +1,12 @@
 import customtkinter as ctk
 from models import ReconstructingMethod, ExtractionMethod
+from reconstruction_algorithms.greedy_placer import SCORES
+from reconstruction_algorithms.rectangle_reconstruction import PLACEMENTS
 from .CTkSpinbox import CTkSpinbox
 
 
 class SidebarFrameModule2(ctk.CTkFrame):
-    def __init__(self, master, cmd_run_extract, cmd_straighten, cmd_run_reconstruct, cmd_save, **kwargs):
+    def __init__(self, master, cmd_run_extract, cmd_straighten, cmd_run_reconstruct, cmd_save, cmd_stop, **kwargs):
         super().__init__(master, width=340, corner_radius=0, **kwargs)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -25,7 +27,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
         self.reconstruct_frame.grid_columnconfigure(0, weight=1)
 
         self.init_extract(frame=self.extract_frame, cmd_run=cmd_run_extract, cmd_straighten=cmd_straighten)
-        self.init_reconstruct(frame=self.reconstruct_frame, cmd_run=cmd_run_reconstruct, cmd_save=cmd_save)
+        self.init_reconstruct(frame=self.reconstruct_frame, cmd_run=cmd_run_reconstruct, cmd_save=cmd_save, cmd_stop=cmd_stop)
         self.set_reconstruct_enabled(False)
         self.save_enabled = False  # the Save button starts greyed out
 
@@ -73,7 +75,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
         )
         self.straighten_button.grid(row=3, column=0, padx=20, pady=4)
 
-    def init_reconstruct(self, frame, cmd_run, cmd_save):
+    def init_reconstruct(self, frame, cmd_run, cmd_save, cmd_stop):
         """Initialises the part of the sidebar responsible for image reconstruction."""
         self.reconstruct_title = ctk.CTkLabel(
             frame,
@@ -155,6 +157,15 @@ class SidebarFrameModule2(ctk.CTkFrame):
             state="disabled",
         )
         self.save_button.grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        # Stop button - active only while a computation is running
+        self.stop_button = ctk.CTkButton(
+            self.reconstruct_buttons_frame,
+            text="Stop",
+            command=cmd_stop,
+            state="disabled",
+        )
+        self.stop_button.grid(row=1, column=0, columnspan=2, pady=(6, 0), sticky="ew")
 
     def reconstruct_parameters_show(self, reconstruction_mode_str):
         reconstruction_mode = ReconstructingMethod(reconstruction_mode_str)
@@ -449,6 +460,28 @@ class SidebarFrameModule2(ctk.CTkFrame):
                 row += 1
 
 
+            case ReconstructingMethod.RECTANGLES:
+                def add_dropdown(row, label_text, values):
+                    ctk.CTkLabel(
+                        self.dynamic_params_frame,
+                        text=label_text,
+                    ).grid(row=row, column=0, padx=(0, 8), pady=4, sticky="w")
+                    dropdown = ctk.CTkOptionMenu(self.dynamic_params_frame, values=values)
+                    dropdown.grid(row=row, column=1, pady=4, sticky="ew")
+                    dropdown.set(values[0])
+                    return dropdown
+
+                self.placement_dropdown = add_dropdown(0, "Placement:", PLACEMENTS)
+                self.score_dropdown = add_dropdown(1, "Layout score:", SCORES)
+
+                self.text_direction_var = ctk.BooleanVar(value=False)
+                self.text_direction_checkbox = ctk.CTkCheckBox(
+                    self.dynamic_params_frame,
+                    text="Use text direction (OCR)",
+                    variable=self.text_direction_var,
+                )
+                self.text_direction_checkbox.grid(row=2, column=0, columnspan=2, pady=(4, 8), sticky="w")
+
     def get_extraction_method(self) -> str:
         """Retrieves the currently selected ExtractionMethod value."""
         return self.extract_opt_dropdown.get()
@@ -469,6 +502,9 @@ class SidebarFrameModule2(ctk.CTkFrame):
         """
         self.run_extract_button.configure(state="disabled" if busy else "normal")
         self.extract_opt_dropdown.configure(state="disabled" if busy else "normal")
+        self.reconstruct_opt_dropdown.configure(state="disabled" if busy else "normal")
+        self.reset_params_button.configure(state="disabled" if busy else "normal")
+        self.stop_button.configure(state="normal" if busy else "disabled")
 
         if busy:
             self.straighten_button.configure(state="disabled")
@@ -564,5 +600,12 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
                 if scoring_function == "compare edge pixels":
                     params["blur_fraction"] = get_val(self.blur_fraction_entry, float, 0.5)
+
+            case ReconstructingMethod.RECTANGLES.value:
+                params = {
+                    "placement": self.placement_dropdown.get(),
+                    "score": self.score_dropdown.get(),
+                    "use_text_direction": bool(self.text_direction_var.get()),
+                }
 
         return params

@@ -78,3 +78,4 @@ class ReconstructingMethod(str, Enum):
     EVOLUTION = "Evolution Algorithm"
     EMD = "EMD Matching"
     PAIRWISE = "Pairwise compatibility scores"
+    RECTANGLES = "Rectangles (NN)"
