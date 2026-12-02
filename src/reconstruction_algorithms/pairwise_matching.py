@@ -575,4 +575,4 @@ def run_pairwise(
         return None
 
     reconstructed_image, reconstructed_fragments = result
-    return reconstructed_image
+    return reconstructed_image, reconstructed_fragments
