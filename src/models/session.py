@@ -19,6 +19,7 @@ class ProjectSession:
         extracted_fragments (List[ImageFragment]): List of fragments extracted from the image in module 2, in the same format as `fragments`.
         pieces_on_background (np.ndarray, optional): Image matrix of fragments scattered on a solid background.
         reconstructed_image (np.ndarray, optional): Image matrix after reconstructing it using one of the algorithms.
+        fragments_in_reconstructed (np.ndarray, optional): List of fragments with their coordinates and rotation in the reconstructed image.
     """
 
     original_image: Optional[np.ndarray] = None
@@ -30,3 +31,4 @@ class ProjectSession:
     extracted_fragments: List[ImageFragment] = None
     pieces_on_background: Optional[np.ndarray] = None
     reconstructed_image: Optional[np.ndarray] = None
+    fragments_in_reconstructed: List[ImageFragment] = None

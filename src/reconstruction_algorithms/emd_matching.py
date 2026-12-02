@@ -1237,6 +1237,52 @@ def _extract_valid_fragments(fragments) -> list[ImageFragment]:
     return [f for f in list(fragments) if hasattr(f, "data") and isinstance(f.data, np.ndarray)]
 
 
+def _build_reconstructed_fragments(
+    original_fragments: list[ImageFragment],
+    final_piece: CompositePiece,
+) -> list[ImageFragment]:
+    """
+    Extracts updated (original_x, original_y, rotation) for each fragment from its final
+    2x3 rigid transform on `final_piece.image_bgra`, preserving input fragment order.
+    """
+    transform_by_id = {id(frag): M for frag, M in final_piece.members}
+    reconstructed: list[ImageFragment] = []
+
+    for frag in original_fragments:
+        M = transform_by_id.get(id(frag))
+        if M is None:
+            # Fragment was not attached (possible only when force_attach_orphans=False)
+            reconstructed.append(
+                ImageFragment(
+                    data=frag.data,
+                    original_x=frag.original_x,
+                    original_y=frag.original_y,
+                    rotation=frag.rotation,
+                )
+            )
+            continue
+
+        h, w = frag.data.shape[:2]
+        corners = np.array([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], dtype=np.float64)
+        trans_corners = (corners @ M[:, :2].T) + M[:, 2]
+
+        new_x = int(round(float(np.min(trans_corners[:, 0]))))
+        new_y = int(round(float(np.min(trans_corners[:, 1]))))
+
+        delta_deg = float(np.degrees(np.arctan2(M[1, 0], M[0, 0])))
+        new_rotation = float((frag.rotation + delta_deg) % 360.0)
+
+        reconstructed.append(
+            ImageFragment(
+                data=frag.data,
+                original_x=new_x,
+                original_y=new_y,
+                rotation=new_rotation,
+            )
+        )
+
+    return reconstructed
+
 def run_emd(
     fragments: list[ImageFragment],
     cut_mode: str = "auto",
@@ -1245,7 +1291,7 @@ def run_emd(
     allow_blank_borders: bool = False,
     force_attach_orphans: bool = True,
     seeds_per_pair: int = 24,
-) -> np.ndarray:
+) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Main entry point: assembles all BGRA ImageFragments into a single unified reconstruction
     tailored for text documents using:
@@ -1259,9 +1305,17 @@ def run_emd(
 
     fragments_list = _extract_valid_fragments(fragments)
     if not fragments_list:
-        return np.zeros((400, 400, 3), dtype=np.uint8)
+        return np.zeros((400, 400, 3), dtype=np.uint8), []
     if len(fragments_list) == 1:
-        return _bgra_to_bgr_with_bg(fragments_list[0].data)
+        single = fragments_list[0]
+        return _bgra_to_bgr_with_bg(single.data), [
+            ImageFragment(
+                data=single.data,
+                original_x=0,
+                original_y=0,
+                rotation=single.rotation,
+            )
+        ]
 
     identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
     pieces = [
@@ -1319,7 +1373,9 @@ def run_emd(
         if pbar.n < pbar.total:
             pbar.update(pbar.total - pbar.n)
 
-    return _bgra_to_bgr_with_bg(pieces[0].image_bgra)
+    reconstructed_img = _bgra_to_bgr_with_bg(pieces[0].image_bgra)
+    reconstructed_fragments = _build_reconstructed_fragments(fragments_list, pieces[0])
+    return reconstructed_img, reconstructed_fragments
 
 def _bgra_to_bgr_with_bg(
     bgra: np.ndarray, 

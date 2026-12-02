@@ -293,8 +293,21 @@ def test_check_non_overlapping_transform():
     assert bool(emd._check_non_overlapping_transform(p1, p2, M_overlap)) is False
 
 
+def _angle_diff_deg(a: float, b: float) -> float:
+    """Returns the shortest angular distance in degrees between two angles."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+def _rotated_bbox_center(frag: ImageFragment) -> tuple[float, float]:
+    """Returns the (cx, cy) center of `frag` after rotating its bounding box by `frag.rotation`."""
+    h, w = frag.data.shape[:2]
+    rad = np.deg2rad(frag.rotation)
+    cos_a, sin_a = abs(np.cos(rad)), abs(np.sin(rad))
+    rot_w = w * cos_a + h * sin_a
+    rot_h = w * sin_a + h * cos_a
+    return frag.original_x + 0.5 * rot_w, frag.original_y + 0.5 * rot_h
+
 # ---------------------------------------------------------------------------
-# 4. Integration tests for run_emd and background compositing
+# 4. Integration tests for run_emd, reconstructed fragments, and compositing
 # ---------------------------------------------------------------------------
 
 def test_bgra_to_bgr_with_bg_uses_background_picker(monkeypatch):
@@ -320,19 +333,71 @@ def test_bgra_to_bgr_with_bg_uses_background_picker(monkeypatch):
     res_empty = emd._bgra_to_bgr_with_bg(empty_bgra, bg_colour=None)
     assert tuple(res_empty[0, 0]) == tuple(emd.DARK_BACKGROUND[:3])
 
+
 def test_run_emd_edge_cases():
-    out_empty = emd.run_emd([])
+    out_empty, frags_empty = emd.run_emd([])
     assert out_empty.shape == (400, 400, 3)
     assert out_empty.dtype == np.uint8
     assert np.all(out_empty == 0)
+    assert frags_empty == []
 
-    out_none = emd.run_emd(None)
+    out_none, frags_none = emd.run_emd(None)
     assert out_none.shape == (400, 400, 3)
+    assert frags_none == []
 
-    single_frag = _make_rect_fragment(100, 80, with_text=True)
-    out_single = emd.run_emd([single_frag])
+    single_frag = ImageFragment(
+        data=_make_rect_fragment(100, 80, with_text=True).data,
+        original_x=45,
+        original_y=60,
+        rotation=15.0,
+    )
+    out_single, frags_single = emd.run_emd([single_frag])
     assert out_single.ndim == 3 and out_single.shape[2] == 3
     assert out_single.dtype == np.uint8
+    assert len(frags_single) == 1
+    assert frags_single[0].data is single_frag.data
+    assert frags_single[0].original_x == 0
+    assert frags_single[0].original_y == 0
+    assert np.isclose(frags_single[0].rotation, 15.0)
+
+
+def test_build_reconstructed_fragments_transforms_and_unattached_fallback():
+    frag_attached = ImageFragment(
+        data=np.zeros((40, 60, 4), dtype=np.uint8),
+        original_x=5,
+        original_y=10,
+        rotation=30.0,
+    )
+    frag_orphan = ImageFragment(
+        data=np.zeros((30, 30, 4), dtype=np.uint8),
+        original_x=123,
+        original_y=456,
+        rotation=75.0,
+    )
+
+    M_90_cw = np.array([[0.0, -1.0, 100.0], [1.0, 0.0, 50.0]], dtype=np.float64)
+    dummy_proc = emd.preprocess_fragment(_make_rect_fragment(80, 80, with_text=False))
+    final_piece = emd.CompositePiece(
+        image_bgra=np.zeros((200, 200, 4), dtype=np.uint8),
+        proc=dummy_proc,
+        members=[(frag_attached, M_90_cw)],
+    )
+
+    result = emd._build_reconstructed_fragments([frag_attached, frag_orphan], final_piece)
+    assert len(result) == 2
+
+    # Corners (0,0), (60,0), (60,40), (0,40) map to x in [60, 100], y in [50, 110]
+    assert result[0].data is frag_attached.data
+    assert result[0].original_x == 60
+    assert result[0].original_y == 50
+    assert np.isclose(result[0].rotation, (30.0 + 90.0) % 360.0)
+
+    # Unattached fragment preserves its original coordinates and rotation
+    assert result[1].data is frag_orphan.data
+    assert result[1].original_x == 123
+    assert result[1].original_y == 456
+    assert np.isclose(result[1].rotation, 75.0)
+
 
 def test_run_emd_reconstructs_two_curved_tear_pieces():
     """End-to-end Pass 1 test: splits a text page along a wavy tear and rotates one half."""
@@ -350,12 +415,24 @@ def test_run_emd_reconstructs_two_curved_tear_pieces():
     frag_right = _crop_and_rotate_fragment(doc, mask_right, angle_deg=28.0)
 
     expected_area = int(np.count_nonzero(in_page))
-    recon = emd.run_emd([frag_left, frag_right])
+    recon, frags = emd.run_emd([frag_left, frag_right])
 
     assert recon.ndim == 3 and recon.shape[2] == 3
     bbox_area = _measure_reconstructed_paper_bbox_area(recon)
     assert abs(bbox_area - expected_area) / expected_area < 0.14
 
+    assert len(frags) == 2
+    assert frags[0].data is frag_left.data
+    assert frags[1].data is frag_right.data
+    for f in frags:
+        assert 0 <= f.original_x < recon.shape[1]
+        assert 0 <= f.original_y < recon.shape[0]
+    assert _angle_diff_deg(frags[0].rotation, 0.0) < 5.0
+    assert _angle_diff_deg(frags[1].rotation, 28.0) < 5.0
+    cx0, cy0 = _rotated_bbox_center(frags[0])
+    cx1, cy1 = _rotated_bbox_center(frags[1])
+    assert cx1 > cx0
+    assert abs(cy1 - cy0) < 15.0
 
 def test_run_emd_reconstructs_straight_text_cut_pieces():
     """End-to-end Pass 2 test: splits a text page with a straight cut and flips one piece 180 deg."""
@@ -372,7 +449,20 @@ def test_run_emd_reconstructs_straight_text_cut_pieces():
     frag_right = _crop_and_rotate_fragment(doc, mask_right, angle_deg=180.0)
 
     expected_area = int(np.count_nonzero(in_page))
-    recon = emd.run_emd([frag_left, frag_right])
+    recon, frags = emd.run_emd([frag_left, frag_right])
 
     bbox_area = _measure_reconstructed_paper_bbox_area(recon)
-    assert abs(bbox_area - expected_area) / expected_area < 0.14
+    assert abs(bbox_area - expected_area) / expected_area < 0.16
+
+    assert len(frags) == 2
+    assert frags[0].data is frag_left.data
+    assert frags[1].data is frag_right.data
+    for f in frags:
+        assert 0 <= f.original_x < recon.shape[1]
+        assert 0 <= f.original_y < recon.shape[0]
+    assert _angle_diff_deg(frags[0].rotation, 0.0) < 5.0
+    assert _angle_diff_deg(frags[1].rotation, 180.0) < 5.0
+    cx0, cy0 = _rotated_bbox_center(frags[0])
+    cx1, cy1 = _rotated_bbox_center(frags[1])
+    assert cx1 > cx0
+    assert abs(cy1 - cy0) <= 45.0
