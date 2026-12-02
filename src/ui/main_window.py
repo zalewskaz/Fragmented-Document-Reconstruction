@@ -648,14 +648,15 @@ class MainWindow(ctk.CTk):
                         if not EDGE_WEIGHTS_PATH.is_file():
                             raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
                         self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
-                    image = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
+                    image, fragments_in_reconstructed = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
                                            stop_callback=stop_callback, **params)
                 case _:
                     image, fragments_in_reconstructed = ProjectSession.pieces_on_background, ProjectSession.extracted_fragments
             raise_if_stopped(stop_callback)
             return image, fragments_in_reconstructed
 
-        def on_done(image, fragments_in_reconstructed):
+        def on_done(result):
+            image, fragments_in_reconstructed = result
             ProjectSession.reconstructed_image = image
             ProjectSession.fragments_in_reconstructed = fragments_in_reconstructed
             self.render_image_on_ui(image)
