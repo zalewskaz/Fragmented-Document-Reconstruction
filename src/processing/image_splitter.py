@@ -1,7 +1,17 @@
-from models import ImageFragment, EdgePixelAttributionOption
+from models import ImageFragment, EdgePixelAttributionOption, RotationOption
 import numpy as np
 import cv2
 import random
+from src.processing import background_arrange, fragment_rotation
+
+class ProcessingStopped(Exception):
+    """Raised in the worker thread when the user pressed Stop and there's no partial result worth keeping."""
+
+
+def raise_if_stopped(stop_callback):
+    """Raises ProcessingStopped if the user pressed Stop (stop_callback returns True)."""
+    if stop_callback is not None and stop_callback():
+        raise ProcessingStopped
 
 def split_image(
     original_image: np.ndarray,
@@ -184,3 +194,45 @@ def get_neighboring_piece_labels(
                 neighboring_labels.add(neighbor_label)
 
     return neighboring_labels
+
+def fragment_image(image: np.ndarray, mask: np.ndarray, edge_pixel_option: str,
+                       rotation_option: str, stop_callback=None) -> tuple[list[ImageFragment], np.ndarray]:
+        """
+        Executes the full fragmentation pipeline on a single image: cuts the image into pieces, rotates them (if such option is selected) and scatters them on a background.
+
+        It doesn't read anything from the UI and doesn't change ProjectSession, so it can run in the worker thread.
+
+        Args:
+            image (np.ndarray): The original source image matrix.
+            mask (np.ndarray): The binary cut mask.
+            edge_pixel_option (str): The selected EdgePixelAttributionOption value.
+            rotation_option (str): The selected RotationOption value.
+            stop_callback (callable, optional): Function returning True if the user pressed Stop - checked between the steps.
+
+        Returns:
+            tuple[list[ImageFragment], np.ndarray]: The fragments and the finalized, composited image of the scattered fragments.
+
+        Raises:
+            ProcessingStopped: If the user pressed Stop.
+        """
+
+        height, width = image.shape[:2]
+
+        # cut the image into pieces along the mask lines
+        fragments_list = split_image(image, mask, edge_pixel_option)
+        raise_if_stopped(stop_callback)
+
+        # rotate pieces according to the selected dropdown option
+        if rotation_option == RotationOption.ROTATION_RANDOM.value:
+            fragments_list = fragment_rotation.rotate_fragments_randomly(fragments_list)
+        elif rotation_option == RotationOption.ROTATION_90DEG.value:
+            fragments_list = fragment_rotation.rotate_fragments_90deg(fragments_list)
+        elif rotation_option == RotationOption.ROTATION_180DEG.value:
+            fragments_list = fragment_rotation.rotate_fragments_180deg(fragments_list)
+        raise_if_stopped(stop_callback)
+
+        # scatter the pieces on a background that contrasts with the document
+        bg_colour = background_arrange.pick_background_colour(image)
+        pieces_on_background = background_arrange.arrange_on_background(height, width, fragments_list, bg_colour)
+
+        return fragments_list, pieces_on_background

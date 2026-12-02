@@ -8,6 +8,7 @@ import copy
 import cv2
 from processing import orient_fragments, straighten_fragments, pick_background_colour, DARK_BACKGROUND
 from functools import partial
+from models import ImageFragment
 
 class FitnessEvaluator:
     def __init__(self, fragments, contour_anchors, width, height, scale_factor=4.0, 
@@ -1223,6 +1224,30 @@ def calculate_optimal_board_size(fragments, aspect_ratio=1.414, margin_multiplie
     
     return int(width), int(height)
 
+def _build_reconstructed_fragments(fragments, layout) -> list[ImageFragment]:
+    """
+    Converts decoded [x, y, rot] layout coordinates into updated ImageFragment objects,
+    applying the same canvas shift as `render_reconstruction` when coordinates are negative.
+    """
+    if not fragments or not layout:
+        return []
+
+    min_x = min(0, *(int(gene[0]) for gene in layout))
+    min_y = min(0, *(int(gene[1]) for gene in layout))
+
+    reconstructed: list[ImageFragment] = []
+    for frag, (x, y, rot) in zip(fragments, layout):
+        reconstructed.append(
+            ImageFragment(
+                data=frag.data,
+                original_x=int(x) - min_x,
+                original_y=int(y) - min_y,
+                rotation=float((frag.rotation + rot) % 360.0),
+            )
+        )
+
+    return reconstructed
+
 def run_evolution_cluster(
     fragments,
     funkhouser: bool = False,
@@ -1248,7 +1273,7 @@ def run_evolution_cluster(
     height: int = 3508,
 ):
     if not fragments:
-        return np.zeros((height, width, 4), dtype=np.uint8)
+        return np.zeros((height, width, 4), dtype=np.uint8), []
 
     straightened = straighten_fragments(fragments)
     oriented_results = orient_fragments([frag for frag, _ in straightened])
@@ -1308,5 +1333,6 @@ def run_evolution_cluster(
         board_width=width,
         board_height=height,
     )
+    reconstructed_fragments = _build_reconstructed_fragments(fragments, best_layout)
 
-    return result_matrix
+    return result_matrix, reconstructed_fragments

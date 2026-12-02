@@ -277,7 +277,7 @@ def test_run_evolution_cluster_end_to_end(monkeypatch, sample_fragments, use_fun
     monkeypatch.setattr(ga.EvolutionaryAlgorithm, "__init__", fast_init)
     monkeypatch.setattr(ga.EvolutionaryAlgorithm, "train", fast_train)
 
-    result_img = ga.run_evolution_cluster(sample_fragments, funkhouser=use_funkhouser)
+    result_img, reconstructed_frags = ga.run_evolution_cluster(sample_fragments, funkhouser=use_funkhouser)
 
     assert isinstance(result_img, np.ndarray)
     assert result_img.ndim == 3
@@ -285,6 +285,13 @@ def test_run_evolution_cluster_end_to_end(monkeypatch, sample_fragments, use_fun
     assert result_img.dtype == np.uint8
     # Verify that fragments were actually rendered onto the canvas
     assert np.any(result_img[:, :, 3] > 0)
+
+    assert len(reconstructed_frags) == len(sample_fragments)
+    for orig, rec in zip(sample_fragments, reconstructed_frags):
+        assert rec.data is orig.data
+        assert 0 <= rec.original_x < result_img.shape[1]
+        assert 0 <= rec.original_y < result_img.shape[0]
+        assert 0.0 <= rec.rotation < 360.0
 
 # --------------------------------------------------------------------
 # 6. EDGE CASES
@@ -429,6 +436,31 @@ def test_fitness_evaluator_handles_more_than_63_fragments():
     assert isinstance(score, float)
     assert isinstance(pairs, frozenset)
 
+def test_build_reconstructed_fragments_offsets_and_rotation(sample_fragments):
+    """Negative layout coordinates must be shifted by the canvas offset and rotations wrapped to [0, 360)."""
+    f0 = DummyFragment(data=sample_fragments[0].data, original_x=5, original_y=10, rotation=30.0)
+    f1 = DummyFragment(data=sample_fragments[1].data, original_x=20, original_y=40, rotation=350.0)
+
+    layout = [
+        [-150.0, -200.0, 45.0],
+        [100.0, 100.0, 25.0],
+    ]
+
+    result = ga._build_reconstructed_fragments([f0, f1], layout)
+    assert len(result) == 2
+
+    # Canvas expands by (+150, +200), shifting (-150, -200) -> (0, 0) and (100, 100) -> (250, 300)
+    assert result[0].data is f0.data
+    assert result[0].original_x == 0
+    assert result[0].original_y == 0
+    assert math.isclose(result[0].rotation, 75.0)
+
+    assert result[1].data is f1.data
+    assert result[1].original_x == 250
+    assert result[1].original_y == 300
+    assert math.isclose(result[1].rotation, (350.0 + 25.0) % 360.0)
+
+
 def test_single_fragment_operators_and_pipeline(monkeypatch):
     """Single-fragment input must not raise ValueError/IndexError in mutation, crossover, or pipeline."""
     single_frag = [make_rect_fragment(120, 140, has_text_lines=True)]
@@ -461,15 +493,21 @@ def test_single_fragment_operators_and_pipeline(monkeypatch):
         ga.EvolutionaryAlgorithm, "train", lambda self, generations=300: orig_train(self, generations=2)
     )
 
-    result_img = ga.run_evolution_cluster(single_frag, funkhouser=True)
+    result_img, reconstructed_frags = ga.run_evolution_cluster(single_frag, funkhouser=True)
     assert isinstance(result_img, np.ndarray)
     assert result_img.ndim == 3 and result_img.shape[2] == 4
     assert np.any(result_img[:, :, 3] > 0)
+    assert len(reconstructed_frags) == 1
+    assert reconstructed_frags[0].data is single_frag[0].data
+    assert 0 <= reconstructed_frags[0].original_x < result_img.shape[1]
+    assert 0 <= reconstructed_frags[0].original_y < result_img.shape[0]
+    assert 0.0 <= reconstructed_frags[0].rotation < 360.0
 
 
 def test_empty_fragments_returns_blank_canvas():
-    """Empty fragment list should safely return an empty transparent RGBA canvas."""
-    result_img = ga.run_evolution_cluster([], width=400, height=600)
+    """Empty fragment list should safely return an empty transparent RGBA canvas and empty fragment list."""
+    result_img, reconstructed_frags = ga.run_evolution_cluster([], width=400, height=600)
     assert result_img.shape == (600, 400, 4)
     assert result_img.dtype == np.uint8
     assert not np.any(result_img[:, :, 3] > 0)
+    assert reconstructed_frags == []

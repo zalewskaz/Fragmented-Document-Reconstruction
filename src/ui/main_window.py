@@ -461,48 +461,6 @@ class MainWindow(ctk.CTk):
 
         self.run_in_background(work, on_done)
 
-    def fragment_image(self, image: np.ndarray, mask: np.ndarray, edge_pixel_option: str,
-                       rotation_option: str, stop_callback=None) -> tuple[list[ImageFragment], np.ndarray]:
-        """
-        Executes the full fragmentation pipeline on a single image: cuts the image into pieces, rotates them (if such option is selected) and scatters them on a background.
-
-        It doesn't read anything from the UI and doesn't change ProjectSession, so it can run in the worker thread.
-
-        Args:
-            image (np.ndarray): The original source image matrix.
-            mask (np.ndarray): The binary cut mask.
-            edge_pixel_option (str): The selected EdgePixelAttributionOption value.
-            rotation_option (str): The selected RotationOption value.
-            stop_callback (callable, optional): Function returning True if the user pressed Stop - checked between the steps.
-
-        Returns:
-            tuple[list[ImageFragment], np.ndarray]: The fragments and the finalized, composited image of the scattered fragments.
-
-        Raises:
-            ProcessingStopped: If the user pressed Stop.
-        """
-
-        height, width = image.shape[:2]
-
-        # cut the image into pieces along the mask lines
-        fragments_list = image_splitter.split_image(image, mask, edge_pixel_option)
-        raise_if_stopped(stop_callback)
-
-        # rotate pieces according to the selected dropdown option
-        if rotation_option == RotationOption.ROTATION_RANDOM.value:
-            fragments_list = fragment_rotation.rotate_fragments_randomly(fragments_list)
-        elif rotation_option == RotationOption.ROTATION_90DEG.value:
-            fragments_list = fragment_rotation.rotate_fragments_90deg(fragments_list)
-        elif rotation_option == RotationOption.ROTATION_180DEG.value:
-            fragments_list = fragment_rotation.rotate_fragments_180deg(fragments_list)
-        raise_if_stopped(stop_callback)
-
-        # scatter the pieces on a background that contrasts with the document
-        bg_colour = background_arrange.pick_background_colour(image)
-        pieces_on_background = background_arrange.arrange_on_background(height, width, fragments_list, bg_colour)
-
-        return fragments_list, pieces_on_background
-
     def run_action_splitting(self):
         """
         Executes the fragmentation task based on the current UI parameters.
@@ -548,7 +506,7 @@ class MainWindow(ctk.CTk):
                 if result_mask is None:
                     result_mask = mask_generator.generate_mask(current_method, height, width, **dynamic_params)
                     raise_if_stopped(stop_callback)
-                fragments, pieces_on_background = self.fragment_image(image, result_mask, edge_pixel_option,
+                fragments, pieces_on_background = image_splitter.fragment_image(image, result_mask, edge_pixel_option,
                                                                       rotation_option, stop_callback)
                 raise_if_stopped(stop_callback)
                 return result_mask, fragments, pieces_on_background
@@ -681,9 +639,9 @@ class MainWindow(ctk.CTk):
         def work():
             match method:
                 case ReconstructingMethod.EMD:
-                    image = run_emd(fragments, **params)
+                    image, fragments_in_reconstructed = run_emd(fragments, **params)
                 case ReconstructingMethod.EVOLUTION:
-                    image = run_evolution_cluster(fragments, **params)
+                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, **params)
                 case ReconstructingMethod.RECTANGLES:
                     device = default_device()
                     if self.edge_model is None:
@@ -692,11 +650,14 @@ class MainWindow(ctk.CTk):
                         self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
                     image = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
                                            stop_callback=stop_callback, **params)
+                case _:
+                    image, fragments_in_reconstructed = ProjectSession.pieces_on_background, ProjectSession.extracted_fragments
             raise_if_stopped(stop_callback)
-            return image
+            return image, fragments_in_reconstructed
 
-        def on_done(image):
+        def on_done(image, fragments_in_reconstructed):
             ProjectSession.reconstructed_image = image
+            ProjectSession.fragments_in_reconstructed = fragments_in_reconstructed
             self.render_image_on_ui(image)
             self.sidebar.set_save_enabled(True)
             self.set_status(f"Reconstructed with {method}.")
@@ -785,7 +746,7 @@ class MainWindow(ctk.CTk):
                     if index == 1:
                         mask_of_first = mask
 
-                    image_fragments, image_result = self.fragment_image(image, mask, edge_pixel_option,
+                    image_fragments, image_result = image_splitter.fragment_image(image, mask, edge_pixel_option,
                                                                         rotation_option, stop_callback)
                     raise_if_stopped(stop_callback)
                     save_image_as_png(save_dir, path, image_result)
