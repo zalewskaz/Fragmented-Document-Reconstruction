@@ -7,7 +7,7 @@ import math
 import copy
 import cv2
 from processing import orient_fragments, straighten_fragments
-from src.processing.background_arrange import pick_background_colour, DARK_BACKGROUND
+from processing.background_arrange import pick_background_colour, DARK_BACKGROUND
 from functools import partial
 
 class FitnessEvaluator:

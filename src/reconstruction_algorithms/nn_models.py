@@ -46,3 +46,10 @@ def load_edge_model(path: Path, device: str = "cpu") -> EdgeMatchNet:
     model = EdgeMatchNet()
     model.load_state_dict(state["state_dict"])
     return model.to(device).eval()
+
+
+def default_device() -> str:
+    """The graphics card, if there is one that can be used."""
+    if torch.cuda.is_available():
+        return "cuda"
+    return "mps" if torch.backends.mps.is_available() else "cpu"

@@ -78,3 +78,4 @@ class ReconstructingMethod(str, Enum):
     # TODO: add other methods
     EVOLUTION = "Evolution Algorithm"
     EMD = "EMD Matching"
+    RECTANGLES = "Rectangles (NN)"
