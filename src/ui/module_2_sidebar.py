@@ -1,24 +1,27 @@
 import customtkinter as ctk
-import cv2
-import numpy as np
-from models import ReconstructingMethod, ProjectSession, RotationOption, EdgePixelAttributionOption, ExtractionMethod
+from models import ReconstructingMethod, ExtractionMethod
 from .CTkSpinbox import CTkSpinbox
+
 
 class SidebarFrameModule2(ctk.CTkFrame):
     def __init__(self, master, cmd_run_extract, cmd_straighten, cmd_run_reconstruct, cmd_save, **kwargs):
-        super().__init__(master, width=220, corner_radius=0, **kwargs)
+        super().__init__(master, width=340, corner_radius=0, **kwargs)
         self.grid_columnconfigure(0, weight=1)
-        
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(0, weight=1)
 
-        # Extract
-        self.extract_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.extract_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
+        # Scrollable container so parameters never get clipped on smaller screens
+        self.scroll_container = ctk.CTkScrollableFrame(self, fg_color="transparent", width=330)
+        self.scroll_container.grid(row=0, column=0, sticky="nsew")
+        self.scroll_container.grid_columnconfigure(0, weight=1)
+
+        # Extract section
+        self.extract_frame = ctk.CTkFrame(self.scroll_container, fg_color="transparent")
+        self.extract_frame.grid(row=0, column=0, sticky="ew", pady=(4, 18))
         self.extract_frame.grid_columnconfigure(0, weight=1)
-        
-        # Reconstruct
-        self.reconstruct_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.reconstruct_frame.grid(row=1, column=0, sticky="nsew")
+
+        # Reconstruct section
+        self.reconstruct_frame = ctk.CTkFrame(self.scroll_container, fg_color="transparent")
+        self.reconstruct_frame.grid(row=1, column=0, sticky="ew", pady=(4, 8))
         self.reconstruct_frame.grid_columnconfigure(0, weight=1)
 
         self.init_extract(frame=self.extract_frame, cmd_run=cmd_run_extract, cmd_straighten=cmd_straighten)
@@ -28,25 +31,24 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
     def init_extract(self, frame, cmd_run, cmd_straighten):
         """Initialises the part of the sidebar responsible for extracting fragments."""
-        # title
-        self.title = ctk.CTkLabel(
+        self.extract_title = ctk.CTkLabel(
             frame,
             text="Extracting",
             text_color="white",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            font=ctk.CTkFont(size=19, weight="bold"),
         )
-        self.title.grid(row=0, column=0, padx=10, pady=10)
+        self.extract_title.grid(row=0, column=0, padx=10, pady=(6, 6))
 
-        # extraction method selection
+        # Extraction method selection
         self.extract_opt_container = ctk.CTkFrame(frame, fg_color="transparent")
-        self.extract_opt_container.grid(row=1, column=0, padx=20, pady=10, sticky="ew")
+        self.extract_opt_container.grid(row=1, column=0, padx=14, pady=4, sticky="ew")
         self.extract_opt_container.grid_columnconfigure(1, weight=1)
 
         self.extract_opt_label = ctk.CTkLabel(
             self.extract_opt_container,
             text="Extraction method:"
         )
-        self.extract_opt_label.grid(row=0, column=0, padx=(0, 10))
+        self.extract_opt_label.grid(row=0, column=0, padx=(0, 8))
 
         self.extract_opt_dropdown = ctk.CTkOptionMenu(
             self.extract_opt_container,
@@ -61,7 +63,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
             text="Show fragment borders",
             command=cmd_run
         )
-        self.run_extract_button.grid(row=2, column=0, padx=20, pady=10)
+        self.run_extract_button.grid(row=2, column=0, padx=20, pady=4)
 
         # straighten fragments button - shows the extracted fragments rotated so their sides are axis-aligned
         self.straighten_button = ctk.CTkButton(
@@ -69,24 +71,25 @@ class SidebarFrameModule2(ctk.CTkFrame):
             text="Straighten fragments",
             command=cmd_straighten
         )
-        self.straighten_button.grid(row=3, column=0, padx=20, pady=10)
-
-        # TODO: optionally add a manual override
+        self.straighten_button.grid(row=3, column=0, padx=20, pady=4)
 
     def init_reconstruct(self, frame, cmd_run, cmd_save):
         """Initialises the part of the sidebar responsible for image reconstruction."""
-        # title
-        self.title = ctk.CTkLabel(
+        self.reconstruct_title = ctk.CTkLabel(
             frame,
             text="Reconstructing",
             text_color="white",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            font=ctk.CTkFont(size=19, weight="bold"),
         )
-        self.title.grid(row=0, column=0, columnspan=2, padx=10, pady=10)
+        self.reconstruct_title.grid(row=0, column=0, columnspan=2, padx=10, pady=(6, 6))
 
-        # Parameters menu
-        self.param_frame = ctk.CTkFrame(frame)
-        self.param_frame.grid(row=1, column=0, columnspan=2, padx=20, pady=6, sticky="ew")
+        # Main outer parameter frame (explicit card color matching Module 1)
+        self.param_frame = ctk.CTkFrame(
+            frame,
+            fg_color=("gray85", "gray20"),
+            corner_radius=8,
+        )
+        self.param_frame.grid(row=1, column=0, columnspan=2, padx=14, pady=4, sticky="ew")
         self.param_frame.grid_columnconfigure((0, 1), weight=1)
 
         self.param_label = ctk.CTkLabel(
@@ -98,16 +101,15 @@ class SidebarFrameModule2(ctk.CTkFrame):
         self.param_label.grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4))
 
         # Reconstructing mode selection
-        # TODO: optionally change into two dropdowns
         self.reconstruct_opt_container = ctk.CTkFrame(self.param_frame, fg_color="transparent")
-        self.reconstruct_opt_container.grid(row=1, column=0, columnspan=2, padx=15, pady=5, sticky="ew")
+        self.reconstruct_opt_container.grid(row=1, column=0, columnspan=2, padx=12, pady=4, sticky="ew")
         self.reconstruct_opt_container.grid_columnconfigure(1, weight=1)
 
         self.reconstruct_opt_label = ctk.CTkLabel(
             self.reconstruct_opt_container,
             text="Reconstructing method:"
         )
-        self.reconstruct_opt_label.grid(row=0, column=0, padx=(0, 10))
+        self.reconstruct_opt_label.grid(row=0, column=0, padx=(0, 8))
 
         reconstruct_methods = [method.value for method in ReconstructingMethod]
 
@@ -117,14 +119,14 @@ class SidebarFrameModule2(ctk.CTkFrame):
             command=self.reconstruct_parameters_show
         )
         self.reconstruct_opt_dropdown.grid(row=0, column=1, sticky="ew")
-        self.reconstruct_opt_dropdown.set(ReconstructingMethod.EMD.value)
+        self.reconstruct_opt_dropdown.set(ReconstructingMethod.EVOLUTION.value)
 
-        # Parameters for the selected splitting method
+        # Parameters for the selected reconstruction method
         self.dynamic_params_frame = ctk.CTkFrame(self.param_frame, fg_color="transparent")
-        self.dynamic_params_frame.grid(row=2, column=0, columnspan=2, padx=10, pady=5, sticky="ew")
+        self.dynamic_params_frame.grid(row=2, column=0, columnspan=2, padx=10, pady=2, sticky="ew")
         self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
 
-        self.reconstruct_parameters_show(ReconstructingMethod.EMD.value)
+        self.reconstruct_parameters_show(ReconstructingMethod.EVOLUTION.value)
 
         # Reset button
         self.reset_params_button = ctk.CTkButton(
@@ -132,27 +134,221 @@ class SidebarFrameModule2(ctk.CTkFrame):
             text="Reset",
             command=self.reset_params_action
         )
-        self.reset_params_button.grid(row=3, column=0, columnspan=2, padx=20, pady=(5, 10))
+        self.reset_params_button.grid(row=3, column=0, columnspan=2, padx=14, pady=(6, 10))
 
-        # Run button
+        # Run and Save buttons placed side by side
+        self.reconstruct_buttons_frame = ctk.CTkFrame(frame, fg_color="transparent")
+        self.reconstruct_buttons_frame.grid(row=2, column=0, columnspan=2, padx=14, pady=(6, 8), sticky="ew")
+        self.reconstruct_buttons_frame.grid_columnconfigure((0, 1), weight=1)
+
         self.run_button = ctk.CTkButton(
-            frame,
+            self.reconstruct_buttons_frame,
             text="Run",
             command=cmd_run
         )
-        self.run_button.grid(row=2, column=0, columnspan=2, padx=20, pady=6)
+        self.run_button.grid(row=0, column=0, padx=(0, 4), sticky="ew")
 
-        # Save button - only in single mode, greyed out until there's a result to save
         self.save_button = ctk.CTkButton(
-            frame,
+            self.reconstruct_buttons_frame,
             text="Save",
             command=cmd_save,
             state="disabled",
         )
-        self.save_button.grid(row=3, column=0, columnspan=2, padx=20, pady=6)
+        self.save_button.grid(row=0, column=1, padx=(4, 0), sticky="ew")
 
-    def reconstruct_parameters_show(self, reconstructing_mode_str):
-        pass
+    def reconstruct_parameters_show(self, reconstruction_mode_str):
+        reconstruction_mode = ReconstructingMethod(reconstruction_mode_str)
+
+        for widget in self.dynamic_params_frame.winfo_children():
+            widget.destroy()
+
+        def add_boxed_section(parent, grid_row, title, specs, pad_last=True):
+            box = ctk.CTkFrame(
+                parent,
+                fg_color="transparent",
+                border_width=1,
+                border_color=("gray65", "gray35"),
+                corner_radius=8,
+            )
+            box.grid(row=grid_row, column=0, columnspan=2, pady=5, sticky="ew")
+            box.grid_columnconfigure(1, weight=1)
+
+            ctk.CTkLabel(
+                box,
+                text=title,
+                font=ctk.CTkFont(weight="bold"),
+            ).grid(row=0, column=0, columnspan=2, padx=8, pady=(5, 3), sticky="w")
+
+            for idx, (label_text, attr_name, start_val, min_val, max_val, step) in enumerate(specs, start=1):
+                # Larger bottom padding on the last item so it doesn't touch the frame border
+                bottom_pad = 10 if (pad_last and idx == len(specs)) else 2
+
+                ctk.CTkLabel(
+                    box,
+                    text=label_text,
+                ).grid(row=idx, column=0, padx=(8, 8), pady=(2, bottom_pad), sticky="w")
+
+                spinbox = CTkSpinbox(
+                    box,
+                    start_value=start_val,
+                    min_value=min_val,
+                    max_value=max_val,
+                    step=step,
+                )
+                spinbox.grid(row=idx, column=1, padx=(0, 8), pady=(2, bottom_pad), sticky="ew")
+                setattr(self, attr_name, spinbox)
+
+            return box
+
+        self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
+
+        match reconstruction_mode:
+            case ReconstructingMethod.EVOLUTION:
+                def set_spinbox_state(spinbox, state):
+                    for child in spinbox.winfo_children():
+                        try:
+                            child.configure(state=state)
+                        except (ValueError, TypeError):
+                            pass
+
+                def on_funkhouser_toggle():
+                    state = "normal" if self.funkhouser_var.get() else "disabled"
+                    set_spinbox_state(self.top_k_entry, state)
+
+                row = 0
+
+                # --- Funkhouser pairwise pre-matching ---
+                self.funkhouser_var = ctk.BooleanVar(value=False)
+                self.funkhouser_checkbox = ctk.CTkCheckBox(
+                    self.dynamic_params_frame,
+                    text="Use Funkhouser pairwise matching",
+                    variable=self.funkhouser_var,
+                    command=on_funkhouser_toggle,
+                )
+                self.funkhouser_checkbox.grid(row=row, column=0, columnspan=2, pady=(2, 2), sticky="w")
+                row += 1
+
+                ctk.CTkLabel(
+                    self.dynamic_params_frame,
+                    text="Top-K matches (Funkhouser):"
+                ).grid(row=row, column=0, padx=(0, 8), pady=(2, 4), sticky="w")
+
+                self.top_k_entry = CTkSpinbox(
+                    self.dynamic_params_frame,
+                    start_value=5,
+                    min_value=1,
+                    max_value=20,
+                    step=1,
+                )
+                set_spinbox_state(self.top_k_entry, "disabled")
+                self.top_k_entry.grid(row=row, column=1, pady=(2, 4), sticky="ew")
+                row += 1
+
+                # --- Frame 1: Performance-affecting parameters ---
+                perf_specs = [
+                    ("Generations:", "generations_entry", 300, 50, 1000, 10),
+                    ("Population size:", "pop_size_entry", 150, 20, 500, 10),
+                    ("Scale factor:", "scale_factor_entry", 4.0, 1.0, 8.0, 0.5),
+                    ("Anchor step (px):", "step_px_entry", 16, 4, 64, 2),
+                    ("Min edge length (px):", "min_edge_len_entry", 50.0, 10.0, 150.0, 5.0),
+                ]
+                add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Parameters affecting execution time:",
+                    perf_specs,
+                )
+                row += 1
+
+                # --- Frame 2: Fitness function weights ---
+                weight_specs = [
+                    ("Overlap penalty:", "w_overlap_entry", 1200.0, 0.0, 10000.0, 100.0),
+                    ("Out of bounds penalty:", "w_out_entry", 2500.0, 0.0, 10000.0, 100.0),
+                    ("Compactness penalty:", "w_compact_entry", 2.5, 0.0, 20.0, 0.5),
+                    ("Edge length reward:", "w_edge_len_entry", 60.0, 0.0, 500.0, 5.0),
+                    ("Color diff penalty:", "w_color_diff_entry", 1.5, 0.0, 20.0, 0.5),
+                    ("Closed cycles reward:", "w_cycle_entry", 6000.0, 0.0, 20000.0, 250.0),
+                    ("Ink continuity reward:", "w_ink_match_entry", 300.0, 0.0, 2000.0, 25.0),
+                ]
+                add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Fitness function weights:",
+                    weight_specs,
+                )
+                row += 1
+
+                # --- Frame 3: Other parameters (at the end) ---
+                other_specs = [
+                    ("Crossover probability:", "crossover_prob_entry", 0.8, 0.0, 1.0, 0.05),
+                    ("Mutation probability:", "mutation_prob_entry", 0.25, 0.0, 1.0, 0.05),
+                    ("Tournament size (k):", "tournament_k_entry", 3, 2, 10, 1),
+                    ("Max Jaccard similarity:", "max_jaccard_entry", 0.85, 0.1, 1.0, 0.05),
+                    ("Contour approx epsilon:", "epsilon_entry", 0.012, 0.002, 0.05, 0.002),
+                ]
+                add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Other parameters:",
+                    other_specs,
+                )
+
+            case ReconstructingMethod.EMD:
+                row = 0
+
+                # --- Frame 1: Performance-affecting parameters ---
+                emd_perf_specs = [
+                    ("Seeds per pair:", "emd_seeds_entry", 24, 4, 64, 4),
+                    ("EMD tolerance (eps ratio):", "emd_eps_ratio_entry", 0.028, 0.004, 0.08, 0.004),
+                ]
+                perf_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Parameters affecting execution time:",
+                    emd_perf_specs,
+                    pad_last=False,
+                )
+                cut_mode_row = len(emd_perf_specs) + 1
+                ctk.CTkLabel(
+                    perf_box,
+                    text="Cut mode:",
+                ).grid(row=cut_mode_row, column=0, padx=(8, 8), pady=(2, 10), sticky="w")
+
+                self.emd_cut_mode_dropdown = ctk.CTkOptionMenu(
+                    perf_box,
+                    values=["Auto", "Curved", "Straight"],
+                )
+                self.emd_cut_mode_dropdown.grid(row=cut_mode_row, column=1, padx=(0, 8), pady=(2, 10), sticky="ew")
+                self.emd_cut_mode_dropdown.set("Auto")
+                row += 1
+
+                # --- Frame 2: Other parameters ---
+                emd_other_specs = [
+                    ("Min seam length (px):", "emd_min_len_entry", 25.0, 5.0, 150.0, 5.0),
+                ]
+                other_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Other parameters:",
+                    emd_other_specs,
+                    pad_last=False,
+                )
+
+                self.emd_allow_blank_var = ctk.BooleanVar(value=False)
+                self.emd_allow_blank_checkbox = ctk.CTkCheckBox(
+                    other_box,
+                    text="Allow blank borders",
+                    variable=self.emd_allow_blank_var,
+                )
+                self.emd_allow_blank_checkbox.grid(row=2, column=0, columnspan=2, padx=8, pady=(4, 4), sticky="w")
+
+                self.emd_force_attach_var = ctk.BooleanVar(value=True)
+                self.emd_force_attach_checkbox = ctk.CTkCheckBox(
+                    other_box,
+                    text="Force attach remaining scraps",
+                    variable=self.emd_force_attach_var,
+                )
+                self.emd_force_attach_checkbox.grid(row=3, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w")
 
     def get_extraction_method(self) -> str:
         """Retrieves the currently selected ExtractionMethod value."""
@@ -164,7 +360,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
     def reset_params_action(self):
         """Resets parameters to their default state."""
-        reconstructing_method = self.get_reconstructing_method()
+        reconstructing_method = self.get_reconstruction_method()
         self.reconstruct_parameters_show(reconstructing_method)
 
     def set_busy(self, busy: bool):
@@ -177,8 +373,6 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
         if busy:
             self.straighten_button.configure(state="disabled")
-            self.reconstruct_opt_dropdown.configure(state="disabled")
-            self.reset_params_button.configure(state="disabled")
             self.run_button.configure(state="disabled")
             self.save_button.configure(state="disabled")
         else:
@@ -187,30 +381,72 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
     def set_save_enabled(self, enabled: bool):
         """Enables or disables the Save button."""
-        self.save_enabled = enabled  # remembered, so set_busy can restore it after a computation
+        self.save_enabled = enabled
         self.save_button.configure(state="normal" if enabled else "disabled")
 
     def set_reconstruct_enabled(self, enabled: bool):
         """Enables or disables the options that need extracted fragments: straightening and reconstruction."""
-        self.reconstruct_enabled = enabled  # remembered, so set_busy can restore it after a computation
+        self.reconstruct_enabled = enabled
         self.straighten_button.configure(state="normal" if enabled else "disabled")
-        self.reconstruct_opt_dropdown.configure(state="normal" if enabled else "disabled")
-        # TODO: disable everything in the dynamic params frame
-        self.reset_params_button.configure(state="normal" if enabled else "disabled")
         self.run_button.configure(state="normal" if enabled else "disabled")
-        # TODO: disable save if needed
-        # self.save_button.configure(state="normal" if enabled else "disabled")
 
     def set_batch_mode(self, is_batch: bool):
         """Configures the UI layout for batch mode (one "Run & Save" button) or single mode (separate "Run" and "Save" buttons)."""
         if is_batch:
             self.run_button.configure(text="Run & Save")
             self.save_button.grid_remove()
+            self.run_button.grid_configure(columnspan=2, padx=0)
         else:
             self.run_button.configure(text="Run")
+            self.run_button.grid_configure(columnspan=1, padx=(0, 4))
             self.save_button.grid()
         self.set_save_enabled(False)
 
     def get_reconstruction_method(self):
         """Retrieves the currently selected reconstruction method."""
         return self.reconstruct_opt_dropdown.get()
+
+    def get_reconstruct_parameters(self) -> dict:
+        """Retrieves the currently selected parameters for the active reconstruction method."""
+        method = self.get_reconstruction_method()
+        params = {}
+
+        def get_val(spinbox, cast_fn, default):
+            val = spinbox.get()
+            return cast_fn(val) if val is not None else default
+
+        match method:
+            case ReconstructingMethod.EVOLUTION.value:
+                params = {
+                    "funkhouser": bool(self.funkhouser_var.get()),
+                    "top_k": get_val(self.top_k_entry, int, 5),
+                    "generations": get_val(self.generations_entry, int, 300),
+                    "pop_size": get_val(self.pop_size_entry, int, 150),
+                    "scale_factor": get_val(self.scale_factor_entry, float, 4.0),
+                    "step_px": get_val(self.step_px_entry, int, 16),
+                    "min_edge_len": get_val(self.min_edge_len_entry, float, 50.0),
+                    "crossover_prob": get_val(self.crossover_prob_entry, float, 0.8),
+                    "mutation_prob": get_val(self.mutation_prob_entry, float, 0.25),
+                    "k": get_val(self.tournament_k_entry, int, 3),
+                    "max_jaccard": get_val(self.max_jaccard_entry, float, 0.85),
+                    "epsilon": get_val(self.epsilon_entry, float, 0.012),
+                    "w_overlap": get_val(self.w_overlap_entry, float, 1200.0),
+                    "w_out": get_val(self.w_out_entry, float, 2500.0),
+                    "w_compact": get_val(self.w_compact_entry, float, 2.5),
+                    "w_edge_len": get_val(self.w_edge_len_entry, float, 60.0),
+                    "w_color_diff": get_val(self.w_color_diff_entry, float, 1.5),
+                    "w_cycle": get_val(self.w_cycle_entry, float, 6000.0),
+                    "w_ink_match": get_val(self.w_ink_match_entry, float, 300.0),
+                }
+
+            case ReconstructingMethod.EMD.value:
+                params = {
+                    "cut_mode": self.emd_cut_mode_dropdown.get().lower(),
+                    "eps_ratio": get_val(self.emd_eps_ratio_entry, float, 0.028),
+                    "min_common_len": get_val(self.emd_min_len_entry, float, 25.0),
+                    "allow_blank_borders": bool(self.emd_allow_blank_var.get()),
+                    "force_attach_orphans": bool(self.emd_force_attach_var.get()),
+                    "seeds_per_pair": get_val(self.emd_seeds_entry, int, 24),
+                }
+
+        return params

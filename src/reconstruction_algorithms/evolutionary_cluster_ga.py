@@ -7,6 +7,9 @@ import math
 import copy
 import cv2
 from processing import orient_fragments, straighten_fragments, pick_background_colour, DARK_BACKGROUND
+from processing import orient_fragments, straighten_fragments
+from src.processing.background_arrange import pick_background_colour, DARK_BACKGROUND
+from functools import partial
 
 class FitnessEvaluator:
     def __init__(self, fragments, contour_anchors, width, height, scale_factor=4.0, 
@@ -407,7 +410,7 @@ def mutate_path(chromosome, contour_anchors, progress):
     temp = max(0.05, 1.0 - progress)
     
     # Structural Mutation: swap two fragments in the order
-    if random.random() < 0.4 * temp:
+    if num_genes >= 2 and random.random() < 0.4 * temp:
         idx1, idx2 = random.sample(range(num_genes), 2)
         
         mutated[idx1]['frag_idx'], mutated[idx2]['frag_idx'] = (
@@ -640,6 +643,7 @@ def crossover_path(parent1, parent2, contour_anchors):
 
         return child
 
+    if len(parent1) < 2: return copy.deepcopy(parent1), copy.deepcopy(parent2)
     return _build_child(parent1, parent2), _build_child(parent2, parent1)
 
 def estimate_fragment_text_angle(frag_data: np.ndarray):
@@ -732,7 +736,7 @@ def estimate_fragment_text_angle(frag_data: np.ndarray):
     return best_angle % 360.0
 
 
-def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_edge_len: float = 50.0):
+def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_edge_len: float = 50.0, epsilon: float = 0.012):
     """
     Extracts anchor points along straight edges, storing a 1D intensity & ink profile
     around each anchor so matching compares actual text lines and paper shading across seams.
@@ -746,7 +750,8 @@ def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_ed
         h, w = gray.shape
 
         binary_mask = (alpha > 127).astype(np.uint8)
-        contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        padded_mask = cv2.copyMakeBorder(binary_mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        contours, _ = cv2.findContours(padded_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
 
         if not contours:
             all_fragments_anchors.append([])
@@ -757,10 +762,10 @@ def extract_contour_anchors(fragments, ocr_known=None, step_px: int = 16, min_ed
         else:
             text_angle = estimate_fragment_text_angle(frag.data)
 
-        main_contour = max(contours, key=cv2.contourArea)
+        main_contour = max(contours, key=cv2.contourArea) - 1
 
-        epsilon = 0.012 * cv2.arcLength(main_contour, True)
-        poly = cv2.approxPolyDP(main_contour, epsilon, True).reshape(-1, 2)
+        approx_epsilon = epsilon * cv2.arcLength(main_contour, True)
+        poly = cv2.approxPolyDP(main_contour, approx_epsilon, True).reshape(-1, 2)
         num_vertices = len(poly)
 
         anchors = []
@@ -1220,47 +1225,90 @@ def calculate_optimal_board_size(fragments, aspect_ratio=1.414, margin_multiplie
     
     return int(width), int(height)
 
-def run_evolution_cluster(fragments, funkhouser=False, width=2480, height=3508):
+def run_evolution_cluster(
+    fragments,
+    funkhouser: bool = False,
+    top_k: int = 5,
+    generations: int = 300,
+    pop_size: int = 150,
+    scale_factor: float = 4.0,
+    step_px: int = 16,
+    min_edge_len: float = 50.0,
+    crossover_prob: float = 0.8,
+    mutation_prob: float = 0.25,
+    k: int = 3,
+    max_jaccard: float = 0.85,
+    epsilon: float = 0.012,
+    w_overlap: float = 1200.0,
+    w_out: float = 2500.0,
+    w_compact: float = 2.5,
+    w_edge_len: float = 60.0,
+    w_color_diff: float = 1.5,
+    w_cycle: float = 6000.0,
+    w_ink_match: float = 300.0,
+    width: int = 2480,
+    height: int = 3508,
+):
+    if not fragments:
+        return np.zeros((height, width, 4), dtype=np.uint8)
+
     straightened = straighten_fragments(fragments)
     oriented_results = orient_fragments([frag for frag, _ in straightened])
 
     fragments = [frag for frag, _ in oriented_results]
     ocr_known = [known for _, known in oriented_results]
 
-    # for the moment, we're using a specified width and height
     width, height = calculate_optimal_board_size(fragments)
-    contour_anchors = extract_contour_anchors(fragments, ocr_known=ocr_known)
+    contour_anchors = extract_contour_anchors(
+        fragments,
+        ocr_known=ocr_known,
+        step_px=step_px,
+        min_edge_len=min_edge_len,
+        epsilon=epsilon,
+    )
+
     if funkhouser:
-        precompute_pairwise_matches(contour_anchors, top_k=5)
+        precompute_pairwise_matches(contour_anchors, top_k=top_k)
     else:
         PAIRWISE_MATCH_CACHE.clear()
-    
+
     evaluator = FitnessEvaluator(
         fragments=fragments,
         contour_anchors=contour_anchors,
-        width=width,  # A4 width at 300 DPI
-        height=height # A4 height at 300 DPI
+        width=width,
+        height=height,
+        scale_factor=scale_factor,
+        w_overlap=w_overlap,
+        w_out=w_out,
+        w_compact=w_compact,
+        w_edge_len=w_edge_len,
+        w_color_diff=w_color_diff,
+        w_cycle=w_cycle,
+        w_ink_match=w_ink_match,
     )
+
+    selection_fn = partial(jaccard_tournament_selection, k=k, max_jaccard=max_jaccard)
 
     ea = EvolutionaryAlgorithm(
         objective_func=evaluator.evaluate_with_graph,
         mutation_op=mutate_path,
         crossover_op=crossover_path,
-        selection_op=jaccard_tournament_selection,
+        selection_op=selection_fn,
         fragments=fragments,
         contour_anchors=contour_anchors,
-        pop_size=150
+        pop_size=pop_size,
+        crossover_prob=crossover_prob,
+        mutation_prob=mutation_prob,
     )
 
-    # Training
-    best_individual, best_score, _, _ = ea.train(generations=300)
+    best_individual, best_score, _, _ = ea.train(generations=generations)
 
     best_layout = decode_path_to_layout(best_individual, fragments, contour_anchors, width, height)
     result_matrix = render_reconstruction(
-        best_chromosome=best_layout, 
-        fragments=fragments, 
-        board_width=width, 
-        board_height=height
+        best_chromosome=best_layout,
+        fragments=fragments,
+        board_width=width,
+        board_height=height,
     )
 
     return result_matrix

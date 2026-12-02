@@ -678,12 +678,13 @@ class MainWindow(ctk.CTk):
     def run_action_reconstructing(self):
         fragments = ProjectSession.extracted_fragments.copy()
         method = self.sidebar.get_reconstruction_method()
+        params = self.sidebar.get_reconstruct_parameters()
 
         match method:
             case ReconstructingMethod.EMD:
                 image = run_emd(fragments)
             case ReconstructingMethod.EVOLUTION:
-                image = run_evolution_cluster(fragments)
+                image = run_evolution_cluster(fragments, **params)
             case _:
                 image = ProjectSession.pieces_on_background
 
