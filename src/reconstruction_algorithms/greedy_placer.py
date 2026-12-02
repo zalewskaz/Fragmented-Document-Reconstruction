@@ -278,14 +278,9 @@ def render_groups(
     placement: list[PlacedFragment | None],
     trim: int = EDGE_TRIM,
 ) -> list[ImageFragment]:
-    """Draws every group as one image with a transparent background, the group with the most fragments first."""
-    groups = {}
-    for a, place in enumerate(placement):
-        if place is not None:
-            groups.setdefault(place.group, []).append(a)
-
+    """Draws every group as one image with a transparent background, in the order of `group_members`."""
     images = []
-    for members in sorted(groups.values(), key=len, reverse=True):
+    for members in group_members(placement):
         left = min(placement[a].x for a in members)
         top = min(placement[a].y for a in members)
         width = max(placement[a].x + placement[a].width for a in members) - left
@@ -300,6 +295,15 @@ def render_groups(
             region[opaque] = pixels[opaque]
         images.append(ImageFragment(data=image, original_x=0, original_y=0))
     return images
+
+
+def group_members(placement: list[PlacedFragment | None]) -> list[list[int]]:
+    """The fragments of every group, the group with the most fragments first."""
+    groups = {}
+    for a, place in enumerate(placement):
+        if place is not None:
+            groups.setdefault(place.group, []).append(a)
+    return sorted(groups.values(), key=len, reverse=True)
 
 
 def page_limits(sizes: list[tuple[int, int]]) -> tuple[float, float]:
