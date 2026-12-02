@@ -537,3 +537,42 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
     reconstructed_image, reconstructed_fragments = reconstruction_function(processed_fragments, score_function=score_function)
 
     return reconstructed_image, reconstructed_fragments
+
+def run_pairwise(
+    fragments: list[ImageFragment],
+    matching_algorithm: str = "greedy recursive",
+    scoring_function: str = "compare edge pixels",
+    use_anchor: bool = False,
+    anchor: str = "left",
+    blur_fraction: float = 0.5,
+):
+    match matching_algorithm:
+        case "ortools":
+            approach = "ortools_anchor" if use_anchor else "ortools"
+        case "greedy recursive":
+            approach = "greedy_recursive"
+        case "append to anchor":
+            approach = f"append_{anchor}"
+        case _:
+            approach = "greedy_recursive"
+
+    match scoring_function:
+        case "compare edge pixels":
+            score = "blur"
+        case "mahalanobis gradient compatibility":
+            score = "exact_match"  # TODO: implement mgc and swap in here
+        case _:
+            score = "exact_match"
+
+    result = reconstruct_unrotated_strips(
+        fragments,
+        approach=approach,
+        score=score,
+        blur_weight=blur_fraction,
+    )
+
+    if result is None:
+        return None
+
+    reconstructed_image, reconstructed_fragments = result
+    return reconstructed_image

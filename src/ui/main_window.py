@@ -18,6 +18,7 @@ from models import SplittingMethod, ProjectSession, ImageFragment, RotationOptio
 from src.models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
 from src.reconstruction_algorithms import run_evolution_cluster
 from src.reconstruction_algorithms import run_emd
+from src.reconstruction_algorithms import run_pairwise
 from src.ui.module_2_sidebar import SidebarFrameModule2
 from src.utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
 from ui.module_1_sidebar import SidebarFrameModule1
@@ -685,6 +686,8 @@ class MainWindow(ctk.CTk):
                 image = run_emd(fragments)
             case ReconstructingMethod.EVOLUTION:
                 image = run_evolution_cluster(fragments, **params)
+            case ReconstructingMethod.PAIRWISE:
+                image = run_pairwise(fragments, **params)
             case _:
                 image = ProjectSession.pieces_on_background
 
