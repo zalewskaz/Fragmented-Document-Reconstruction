@@ -1,14 +1,19 @@
 import re
 import cv2
 import numpy as np
-import pytesseract
+from rapidocr import RapidOCR
 from models import ImageFragment
 from .fragment_rotation import rotate_fragment
 
-OCR_SCALE = 2
+OCR_SCALE = 1
 OCR_PADDING = 20
-MIN_WORD_CONFIDENCE = 60
+MIN_WORD_CONFIDENCE = 0.6
 WORD_PATTERN = re.compile(r"[A-Za-z]{3,}")
+
+# initialize once; disable angle classification (use_cls) so upside-down text
+# is not automatically flipped and read
+_ocr_engine = RapidOCR(params={"Global.use_cls": False,
+                               "Global.log_level": "error"})
 
 def orient_fragment(fragment: ImageFragment) -> tuple[ImageFragment, bool]:
     """
@@ -81,10 +86,20 @@ def text_score(image: np.ndarray) -> float:
     read with confidence at least MIN_WORD_CONFIDENCE that have at least 3 letters.
     0 if no such word was found.
     """
-    data = pytesseract.image_to_data(np.ascontiguousarray(image), config="--psm 11",
-                                     output_type=pytesseract.Output.DICT)
-    return sum(
-        float(confidence)
-        for text, confidence in zip(data["text"], data["conf"])
-        if float(confidence) >= MIN_WORD_CONFIDENCE and WORD_PATTERN.fullmatch(text.strip(".,;:()"))
-    )
+    result = _ocr_engine(np.ascontiguousarray(image))
+    if not result.txts or result.scores is None:
+        return 0.0
+
+    total = 0.0
+    for box, line, confidence in zip(result.boxes, result.txts, result.scores):
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        if (max(xs) - min(xs)) <= (max(ys) - min(ys)):
+            continue
+        
+        conf = float(confidence)
+        if conf < MIN_WORD_CONFIDENCE:
+            continue
+        words = WORD_PATTERN.findall(line)
+        total += conf * len(words)
+    return total
