@@ -32,7 +32,7 @@ if __name__=="__main__":
     result_images = []
     for approach in ["ortools", "ortools_anchor", "greedy_recursive", "append_left", "append_right", "append_both"]:
         for score in ["blur", "exact_match"]:
-            result_image = reconstruct_unrotated_strips(extracted_fragments, approach, score)
+            result_image, _ = reconstruct_unrotated_strips(extracted_fragments, approach, score)
             label = f"Approach: {approach} | Score: {score}"
             result_images.append((label, result_image))
 

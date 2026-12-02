@@ -128,10 +128,35 @@ def score_edges_with_blur(
     return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
 
 
+def combine_horizontal_strips(
+    images_to_combine: list[np.ndarray],
+) -> tuple[np.ndarray, list[ImageFragment]]:
+    """Combines unrotated vertical strips left-to-right and records their positions."""
+    if not images_to_combine:
+        raise ValueError("images_to_combine cannot be empty.")
+
+    reconstructed_fragments: list[ImageFragment] = []
+    current_x = 0
+
+    for cropped_data in images_to_combine:
+        reconstructed_fragments.append(
+            ImageFragment(
+                data=cropped_data,
+                original_x=current_x,
+                original_y=0,
+                rotation=0.0,
+            )
+        )
+        current_x += cropped_data.shape[1]
+
+    reconstructed_image = np.hstack(images_to_combine)
+    return reconstructed_image, reconstructed_fragments
+
+
 def reconstruct_append_from_left(
         processed_fragments: list[dict],
         score_function: Callable[[dict, dict], float] = score_edges_with_blur
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[ImageFragment]]:
     # find the true left edge (most blank lines on the left)    
     best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
     assembled = [processed_fragments.pop(best_anchor_idx)]
@@ -159,16 +184,22 @@ def reconstruct_append_from_left(
 
     # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
     # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
-    images_to_combine = [item['cropped_data'] for item in assembled]
-    reconstructed_image = np.hstack(images_to_combine)
+    images_to_combine = []
+    for block in assembled:
+        if 'strips' in block:
+            images_to_combine.extend(block['strips'])
+        else:
+            images_to_combine.append(block['cropped_data'])
 
-    return reconstructed_image
+    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
+
+    return reconstructed_image, reconstructed_fragments
 
 
 def reconstruct_append_from_right(
         processed_fragments: list[dict],
         score_function: Callable[[dict, dict], float] = score_edges_with_blur
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[ImageFragment]]:
     # find the true right edge (most blank lines on the right)
     best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "right")
     assembled = [processed_fragments.pop(best_anchor_idx)]
@@ -197,15 +228,15 @@ def reconstruct_append_from_right(
     # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
     # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
     images_to_combine = [item['cropped_data'] for item in assembled]
-    reconstructed_image = np.hstack(images_to_combine)
-
-    return reconstructed_image
+    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
+    
+    return reconstructed_image, reconstructed_fragments
 
 
 def reconstruct_append_from_both_sides(
         processed_fragments: list[dict],
         score_function: Callable[[dict, dict], float] = score_edges_with_blur
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[ImageFragment]]:
     
     # find the true left edge (most blank lines on the left)    
     best_left_anchor_idx, is_good_left_anchor = find_best_anchor_idx(processed_fragments, edge = "left")
@@ -255,18 +286,18 @@ def reconstruct_append_from_both_sides(
     # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
     assembled = assembled_left + assembled_right
     images_to_combine = [item['cropped_data'] for item in assembled]
-    reconstructed_image = np.hstack(images_to_combine)
-
-    return reconstructed_image
+    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
+    
+    return reconstructed_image, reconstructed_fragments
 
 
 def reconstruct_best_matches_recursively(
         processed_fragments: list[dict], 
         variance_threshold: float = 10.0,
         score_function: Callable[[dict, dict], float] = score_edges_with_blur
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[ImageFragment]]:
     # use a dictionary to track active blocks by a unique ID
-    blocks = {i: frag.copy() for i, frag in enumerate(processed_fragments)}
+    blocks = {i: {**frag, 'strips': [frag['cropped_data']]} for i, frag in enumerate(processed_fragments)}
     scores = {}
     next_id = len(blocks)
 
@@ -310,6 +341,7 @@ def reconstruct_best_matches_recursively(
         
         new_block = {
             'cropped_data': np.hstack((left_block['cropped_data'], right_block['cropped_data'])),
+            'strips': left_block['strips'] + right_block['strips'],
             'left_chain': left_block['left_chain'],
             'right_chain': right_block['right_chain'],
             'left_chain_blurred': left_block['left_chain_blurred'],
@@ -341,7 +373,7 @@ def reconstruct_best_matches_recursively(
     # fallback to append_from_left for remaining pieces (margins / blank edges)
     remaining_blocks = list(blocks.values())
     if len(remaining_blocks) == 1:
-        return remaining_blocks[0]['cropped_data']
+        return combine_horizontal_strips(remaining_blocks[0]['strips'])
     else:
         return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
 
@@ -351,7 +383,7 @@ def reconstruct_atsp_ortools(
     time_limit_seconds: int = 2,
     use_anchor: bool = False,
     score_function: Callable[[dict, dict], float] = score_edges_with_blur
-) -> np.ndarray:
+) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Reconstructs strips by solving an Asymmetric TSP with a dummy node
     using Google OR-Tools.
@@ -418,7 +450,9 @@ def reconstruct_atsp_ortools(
         index = solution.Value(routing.NextVar(index))
 
     images_to_combine = [processed_fragments[i]['cropped_data'] for i in order]
-    return np.hstack(images_to_combine)
+    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
+    
+    return reconstructed_image, reconstructed_fragments
 
 def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach = "ortools", score = "blur", **kwargs):
     # dont handle empty fragment list
@@ -500,6 +534,6 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
             print("Unknown scoring function. Defaulting to exact match.")
             score_function = score_edges_equal_values
 
-    reconstructed_image = reconstruction_function(processed_fragments, score_function=score_function)
+    reconstructed_image, reconstructed_fragments = reconstruction_function(processed_fragments, score_function=score_function)
 
-    return reconstructed_image
+    return reconstructed_image, reconstructed_fragments
