@@ -689,7 +689,7 @@ def run_pairwise(
     use_anchor: bool = False,
     anchor: str = "left",
     blur_fraction: float = 0.5,
-    norm: str = "L1",
+    scoring_norm: str = "L1",
 ):
     match matching_algorithm:
         case "ortools":
@@ -716,7 +716,7 @@ def run_pairwise(
         approach=approach,
         score=score,
         blur_weight=blur_fraction,
-        norm=norm,
+        norm=scoring_norm,
     )
 
     if result is None:
