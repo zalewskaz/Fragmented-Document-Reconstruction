@@ -5,6 +5,9 @@ from ortools.constraint_solver import routing_enums_pb2, pywrapcp
 from collections.abc import Callable
 from functools import partial
 
+# ======================
+# FRAGMENT PREPROCESSING
+# ======================
 
 def count_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int = 30, edge = "left") -> int:
     """
@@ -97,21 +100,15 @@ def blur_fragment_preserve_alpha(
 
     return result
 
+# =================
+# SCORING FUNCTIONS
+# =================
 
-def score_edges_equal_values(left_frag: dict, right_frag: dict) -> float:
-    """
-    Scores compatibility of attaching right_frag to the right of left_frag
-    by comparing their adjoining unblurred edge chains pixel-by-pixel.
-    """
-    edge1 = left_frag['right_chain']
-    edge2 = right_frag['left_chain']
-    return float(np.sum((edge1 - edge2) ** 2))
-
-
-def score_edges_with_blur(
+def score_compare_edge_pixels(
     left_frag: dict,
     right_frag: dict,
-    blur_weight: float = 0.5
+    blur_weight: float = 0.5,
+    norm: str = "L1"
 ) -> float:
     """
     Scores compatibility of attaching right_frag to the right of left_frag
@@ -123,10 +120,113 @@ def score_edges_with_blur(
     edge1_blurred = left_frag['right_chain_blurred']
     edge2_blurred = right_frag['left_chain_blurred']
 
-    unblurred_score = np.sum((edge1 - edge2) ** 2)
-    blurred_score = np.sum((edge1_blurred - edge2_blurred) ** 2)
+    if norm == "L2": # MSE
+        unblurred_score = np.sum((edge1 - edge2) ** 2)
+        blurred_score = np.sum((edge1_blurred - edge2_blurred) ** 2)
+    else: # L1 = MAE
+        unblurred_score = np.sum(np.abs(edge1 - edge2))
+        blurred_score = np.sum(np.abs(edge1_blurred - edge2_blurred))
+    
     return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
 
+
+def score_linear_gradient_extrapolation(
+    left_frag: dict,
+    right_frag: dict,
+    blur_weight: float = 0.5,
+    norm: str = "L1"
+) -> float:
+    """
+    Scores compatibility of attaching right_frag to the right of left_frag
+    using a weighted sum of blurred and unblurred symmetric linear gradient
+    extrapolation errors.
+    """
+    def compute_error(pred_right: np.ndarray, actual_right: np.ndarray,
+                      pred_left: np.ndarray, actual_left: np.ndarray) -> float:
+        err_lr = np.abs(pred_right - actual_right)
+        err_rl = np.abs(pred_left - actual_left)
+        combined_err = err_lr + err_rl
+
+        if norm == "L2":
+            return float(np.sum(combined_err ** 2))
+        else:  # L1
+            return float(np.sum(combined_err))
+
+    unblurred_score = compute_error(
+        left_frag['pred_right_chain'], right_frag['left_chain'],
+        right_frag['pred_left_chain'], left_frag['right_chain'],
+    )
+    blurred_score = compute_error(
+        left_frag['pred_right_chain_blurred'], right_frag['left_chain_blurred'],
+        right_frag['pred_left_chain_blurred'], left_frag['right_chain_blurred'],
+    )
+
+    return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
+
+
+# 1D equivalent of Gallagher's dummy gradients to regularize completely flat margins
+_MGC_DUMMY_GRADIENTS_1D = np.array([-1.0, 0.0, 1.0], dtype=np.float32)
+
+
+def compute_border_gradient_stats(
+    cropped_data: np.ndarray,
+    edge: str = "right",
+    num_cols: int = 4,
+) -> tuple[float, float]:
+    """
+    Computes the scalar mean and variance of horizontal grayscale gradients
+    near the specified border of a strip (1D MGC).
+    """
+    gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    cols_to_use = min(w, max(2, num_cols))
+
+    if w < 2:
+        grads = _MGC_DUMMY_GRADIENTS_1D
+    else:
+        if edge == "right":
+            # Left-to-right gradients near the right border
+            window = gray[:, -cols_to_use:]
+            local_grads = window[:, 1:] - window[:, :-1]
+        else:
+            # Right-to-left gradients near the left border (outward toward the seam)
+            window = gray[:, :cols_to_use]
+            local_grads = window[:, :-1] - window[:, 1:]
+
+        grads = np.concatenate([local_grads.ravel(), _MGC_DUMMY_GRADIENTS_1D])
+
+    mean_grad = float(np.mean(grads))
+    # ddof=1 for sample variance; small epsilon prevents division by zero
+    var_grad = float(np.var(grads, ddof=1)) + 1e-6
+
+    return mean_grad, var_grad
+
+
+def score_mahalanobis_gradient_compatibility(
+    left_frag: dict,
+    right_frag: dict,
+) -> float:
+    """
+    Computes the symmetric 1D Mahalanobis Gradient Compatibility (MGC) cost
+    between left_frag's right edge and right_frag's left edge.
+    """
+    left_border = left_frag['right_chain']
+    right_border = right_frag['left_chain']
+
+    # direction 1: left -> right seam jump normalized by left_frag's right-border variance
+    seam_grad_lr = right_border - left_border
+    dist_lr = np.sum(((seam_grad_lr - left_frag['mgc_right_mean']) ** 2) / left_frag['mgc_right_var'])
+
+    # direction 2: right -> left seam jump normalized by right_frag's left-border variance
+    seam_grad_rl = left_border - right_border
+    dist_rl = np.sum(((seam_grad_rl - right_frag['mgc_left_mean']) ** 2) / right_frag['mgc_left_var'])
+
+    return float(dist_lr + dist_rl)
+
+
+# ====================================
+# COMBINING PIECES INTO FINAL DOCUMENT
+# ====================================
 
 def combine_horizontal_strips(
     images_to_combine: list[np.ndarray],
@@ -155,7 +255,7 @@ def combine_horizontal_strips(
 
 def reconstruct_append_from_left(
         processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
     ) -> tuple[np.ndarray, list[ImageFragment]]:
     # find the true left edge (most blank lines on the left)    
     best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
@@ -198,7 +298,7 @@ def reconstruct_append_from_left(
 
 def reconstruct_append_from_right(
         processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
     ) -> tuple[np.ndarray, list[ImageFragment]]:
     # find the true right edge (most blank lines on the right)
     best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "right")
@@ -235,7 +335,7 @@ def reconstruct_append_from_right(
 
 def reconstruct_append_from_both_sides(
         processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
     ) -> tuple[np.ndarray, list[ImageFragment]]:
     
     # find the true left edge (most blank lines on the left)    
@@ -294,7 +394,7 @@ def reconstruct_append_from_both_sides(
 def reconstruct_best_matches_recursively(
         processed_fragments: list[dict], 
         variance_threshold: float = 10.0,
-        score_function: Callable[[dict, dict], float] = score_edges_with_blur
+        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
     ) -> tuple[np.ndarray, list[ImageFragment]]:
     # use a dictionary to track active blocks by a unique ID
     blocks = {i: {**frag, 'strips': [frag['cropped_data']]} for i, frag in enumerate(processed_fragments)}
@@ -344,8 +444,16 @@ def reconstruct_best_matches_recursively(
             'strips': left_block['strips'] + right_block['strips'],
             'left_chain': left_block['left_chain'],
             'right_chain': right_block['right_chain'],
+            'pred_left_chain': left_block['pred_left_chain'],
+            'pred_right_chain': right_block['pred_right_chain'],
             'left_chain_blurred': left_block['left_chain_blurred'],
-            'right_chain_blurred': right_block['right_chain_blurred']
+            'right_chain_blurred': right_block['right_chain_blurred'],
+            'pred_left_chain_blurred': left_block['pred_left_chain_blurred'],
+            'pred_right_chain_blurred': right_block['pred_right_chain_blurred'],
+            'mgc_left_mean': left_block['mgc_left_mean'],
+            'mgc_left_var': left_block['mgc_left_var'],
+            'mgc_right_mean': right_block['mgc_right_mean'],
+            'mgc_right_var': right_block['mgc_right_var'],
         }
         
         new_id = next_id
@@ -382,7 +490,7 @@ def reconstruct_atsp_ortools(
     processed_fragments: list[dict],
     time_limit_seconds: int = 2,
     use_anchor: bool = False,
-    score_function: Callable[[dict, dict], float] = score_edges_with_blur
+    score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
 ) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Reconstructs strips by solving an Asymmetric TSP with a dummy node
@@ -460,6 +568,8 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
         return None
 
     blur_weight = kwargs.get('blur_weight', 0.5)
+    norm = kwargs.get('norm', 'L1')
+    mgc_cols = kwargs.get('mgc_cols', 5)
     
     # 1. extract edge data for each fragment
     # for each fragment we extract (for each of 2 side borders) a chain of pixel brightnesses
@@ -488,15 +598,37 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
         # extract left and right edge pixels (ignoring the alpha channel for matching)
         left_edge_bgr = cropped_data[:, 0, :3]
         right_edge_bgr = cropped_data[:, -1, :3]
+        left_inner_bgr = cropped_data[:, 1, :3] if cropped_data.shape[1] > 1 else left_edge_bgr
+        right_inner_bgr = cropped_data[:, -2, :3] if cropped_data.shape[1] > 1 else right_edge_bgr
+
         left_edge_blurred_bgr = cropped_blurred_data[:, 0, :3]
         right_edge_blurred_bgr = cropped_blurred_data[:, -1, :3]
+        left_inner_blurred_bgr = cropped_blurred_data[:, 1, :3] if cropped_blurred_data.shape[1] > 1 else left_edge_bgr
+        right_inner_blurred_bgr = cropped_blurred_data[:, -2, :3] if cropped_blurred_data.shape[1] > 1 else right_edge_bgr
         
         # convert the edges to chains of pixel brightness (grayscale)
         # reshape to (H, 1, 3) to use cv2.cvtColor, then flatten to a 1D float array
-        left_chain = cv2.cvtColor(left_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-        right_chain = cv2.cvtColor(right_edge_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-        left_chain_blurred = cv2.cvtColor(left_edge_blurred_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-        right_chain_blurred = cv2.cvtColor(right_edge_blurred_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+        def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
+            return cv2.cvtColor(col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
+        
+        left_chain = to_gray_chain(left_edge_bgr)
+        right_chain = to_gray_chain(right_edge_bgr)
+        left_chain_blurred = to_gray_chain(left_edge_blurred_bgr)
+        right_chain_blurred = to_gray_chain(right_edge_blurred_bgr)
+
+        # linear gradient extrapolation: 2 * edge - inner_neighbor
+        pred_left_chain = 2.0 * left_chain - to_gray_chain(left_inner_bgr)
+        pred_right_chain = 2.0 * right_chain - to_gray_chain(right_inner_bgr)
+        pred_left_chain_blurred = 2.0 * left_chain_blurred - to_gray_chain(left_inner_blurred_bgr)
+        pred_right_chain_blurred = 2.0 * right_chain_blurred - to_gray_chain(right_inner_blurred_bgr)
+
+        # mgc stats
+        mgc_left_mean, mgc_left_var = compute_border_gradient_stats(
+            cropped_data, edge="left", num_cols=mgc_cols
+        )
+        mgc_right_mean, mgc_right_var = compute_border_gradient_stats(
+            cropped_data, edge="right", num_cols=mgc_cols
+        )
 
         # combine them into a dictionary with the fragment and cropped data
         processed_fragments.append({
@@ -504,8 +636,16 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
             'cropped_data': cropped_data,
             'left_chain': left_chain,
             'right_chain': right_chain,
+            'pred_left_chain': pred_left_chain,
+            'pred_right_chain': pred_right_chain,
             'left_chain_blurred': left_chain_blurred,
-            'right_chain_blurred': right_chain_blurred
+            'right_chain_blurred': right_chain_blurred,
+            'pred_left_chain_blurred': pred_left_chain_blurred,
+            'pred_right_chain_blurred': pred_right_chain_blurred,
+            'mgc_left_mean': mgc_left_mean,
+            'mgc_left_var': mgc_left_var,
+            'mgc_right_mean': mgc_right_mean,
+            'mgc_right_var': mgc_right_var,
         })
     
     match approach:
@@ -527,12 +667,16 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
 
     match score:
         case "blur":
-            score_function = partial(score_edges_with_blur, blur_weight=blur_weight)
+            score_function = partial(score_compare_edge_pixels, blur_weight=blur_weight, norm=norm)
         case "exact_match":
-            score_function = score_edges_equal_values
+            score_function = partial(score_compare_edge_pixels, blur_weight=0.0, norm=norm)
+        case "linear_gradient":
+            score_function = partial(score_linear_gradient_extrapolation, blur_weight=blur_weight, norm=norm)
+        case "mgc":
+            score_function = score_mahalanobis_gradient_compatibility
         case _:
             print("Unknown scoring function. Defaulting to exact match.")
-            score_function = score_edges_equal_values
+            score_function = partial(score_compare_edge_pixels, blur_weight=0.0, norm=norm)
 
     reconstructed_image, reconstructed_fragments = reconstruction_function(processed_fragments, score_function=score_function)
 
@@ -545,6 +689,7 @@ def run_pairwise(
     use_anchor: bool = False,
     anchor: str = "left",
     blur_fraction: float = 0.5,
+    norm: str = "L1",
 ):
     match matching_algorithm:
         case "ortools":
@@ -559,8 +704,10 @@ def run_pairwise(
     match scoring_function:
         case "compare edge pixels":
             score = "blur"
+        case "linear gradient extrapolation":
+            score = "linear_gradient"
         case "mahalanobis gradient compatibility":
-            score = "exact_match"  # TODO: implement mgc and swap in here
+            score = "mgc"
         case _:
             score = "exact_match"
 
@@ -569,6 +716,7 @@ def run_pairwise(
         approach=approach,
         score=score,
         blur_weight=blur_fraction,
+        norm=norm,
     )
 
     if result is None:

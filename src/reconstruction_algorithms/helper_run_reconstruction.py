@@ -31,10 +31,11 @@ if __name__=="__main__":
 
     result_images = []
     for approach in ["ortools", "ortools_anchor", "greedy_recursive", "append_left", "append_right", "append_both"]:
-        for score in ["blur", "exact_match"]:
-            result_image, _ = reconstruct_unrotated_strips(extracted_fragments, approach, score)
-            label = f"Approach: {approach} | Score: {score}"
-            result_images.append((label, result_image))
+        for score in ["blur", "exact_match", "linear_gradient", "mgc"]:
+            for norm in ["L1", "L2"]:
+                result_image, _ = reconstruct_unrotated_strips(extracted_fragments, approach, score, norm=norm)
+                label = f"Approach: {approach} | Score: {score} | Norm: {norm}"
+                result_images.append((label, result_image))
 
     # test various blur weights
     # blur_weight_options = [k*0.1 for k in range(0,11)]
