@@ -100,6 +100,11 @@ def blur_fragment_preserve_alpha(
 
     return result
 
+
+def is_blank_edge(edge_chain: np.ndarray, variance_threshold: float = 10.0) -> bool:
+    """Returns True if an edge has low pixel variance (likely a blank margin)."""
+    return float(np.var(edge_chain)) < variance_threshold
+
 # =================
 # SCORING FUNCTIONS
 # =================
@@ -224,6 +229,35 @@ def score_mahalanobis_gradient_compatibility(
     return float(dist_lr + dist_rl)
 
 
+def normalize_scores_ratio(raw_matrix: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """
+    Applies symmetric Pomeranz (2011) ratio normalization to an (n, n)
+    dissimilarity matrix (lower = better). Diagonal entries are ignored.
+    Score for each left-right pairing is the mean of the ratio-normalized 
+    scores for both of those pieces (ie. left against right + right against left). 
+    """
+    n = raw_matrix.shape[0]
+    if n <= 2:
+        # With 2 fragments there is no second-best candidate
+        return raw_matrix.copy()
+
+    work = raw_matrix.astype(np.float64, copy=True)
+    np.fill_diagonal(work, np.inf)
+
+    # Second-smallest dissimilarity for each row (left_frag -> right candidates)
+    # and each column (left candidates -> right_frag)
+    row_second_best = np.partition(work, 1, axis=1)[:, 1]
+    col_second_best = np.partition(work, 1, axis=0)[1, :]
+
+    # (D + eps) / (d2 + eps) maps ambiguous 0/0 ties to 1.0 instead of 0.0
+    row_ratios = (work + eps) / (row_second_best[:, np.newaxis] + eps)
+    col_ratios = (work + eps) / (col_second_best[np.newaxis, :] + eps)
+
+    normalized = 0.5 * (row_ratios + col_ratios)
+    np.fill_diagonal(normalized, 0.0)
+    return normalized
+
+
 # ====================================
 # COMBINING PIECES INTO FINAL DOCUMENT
 # ====================================
@@ -252,6 +286,10 @@ def combine_horizontal_strips(
     reconstructed_image = np.hstack(images_to_combine)
     return reconstructed_image, reconstructed_fragments
 
+
+# ====================================
+# PIECE-MATCHING ALGORITHMS
+# ====================================
 
 def reconstruct_append_from_left(
         processed_fragments: list[dict],
@@ -334,89 +372,100 @@ def reconstruct_append_from_right(
 
 
 def reconstruct_append_from_both_sides(
-        processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
-    ) -> tuple[np.ndarray, list[ImageFragment]]:
-    
-    # find the true left edge (most blank lines on the left)    
-    best_left_anchor_idx, is_good_left_anchor = find_best_anchor_idx(processed_fragments, edge = "left")
+    processed_fragments: list[dict],
+    score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
+    blank_edge_protection: bool = False,
+    variance_threshold: float = 10.0,
+) -> tuple[np.ndarray, list[ImageFragment]]:
+    best_left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="left")
     assembled_left = [processed_fragments.pop(best_left_anchor_idx)]
 
-    # find the true right edge
-    best_right_anchor_idx, is_good_right_anchor = find_best_anchor_idx(processed_fragments, edge = "right")
+    best_right_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="right")
     assembled_right = [processed_fragments.pop(best_right_anchor_idx)]
 
-    # we maintain two growing lists of assembled pieces (first from left, second from right)
-    # we calculate the best-attachment score for each side; we choose the one with a better score
-    # we attach the best matching piece to its side in order to grow the assembled fragment
-    # this is done until all pieces are used
-    
     unmatched = processed_fragments
 
     while unmatched:
-        best_match_score = float('inf')
+        best_key = (True, float('inf'))
         best_match_idx = -1
         attach_to_left = False
-        
-        for i, cand in enumerate(unmatched):
-            score_left = score_function(assembled_left[-1], cand)
-            score_right = score_function(cand, assembled_right[0])
 
-            if score_left < score_right:
-                curr_score = score_left
+        left_frontier_blank = (
+            blank_edge_protection
+            and is_blank_edge(assembled_left[-1]['right_chain'], variance_threshold)
+        )
+        right_frontier_blank = (
+            blank_edge_protection
+            and is_blank_edge(assembled_right[0]['left_chain'], variance_threshold)
+        )
+
+        for i, cand in enumerate(unmatched):
+            left_blank = left_frontier_blank or (
+                blank_edge_protection
+                and is_blank_edge(cand['left_chain'], variance_threshold)
+            )
+            right_blank = right_frontier_blank or (
+                blank_edge_protection
+                and is_blank_edge(cand['right_chain'], variance_threshold)
+            )
+
+            key_left = (left_blank, score_function(assembled_left[-1], cand))
+            key_right = (right_blank, score_function(cand, assembled_right[0]))
+
+            if key_left < key_right:
+                curr_key = key_left
                 curr_attach_left = True
             else:
-                curr_score = score_right
+                curr_key = key_right
                 curr_attach_left = False
-            
-            if curr_score < best_match_score:
-                best_match_score = curr_score
+
+            if curr_key < best_key:
+                best_key = curr_key
                 best_match_idx = i
                 attach_to_left = curr_attach_left
-                
-        # remove the best candidate from unmatched and add it to our assembled list
+
         best_candidate = unmatched.pop(best_match_idx)
-        
         if attach_to_left:
             assembled_left.append(best_candidate)
         else:
             assembled_right.insert(0, best_candidate)
 
-    # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
-    # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
     assembled = assembled_left + assembled_right
     images_to_combine = [item['cropped_data'] for item in assembled]
-    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
-    
-    return reconstructed_image, reconstructed_fragments
+    return combine_horizontal_strips(images_to_combine)
 
 
 def reconstruct_best_matches_recursively(
         processed_fragments: list[dict], 
         variance_threshold: float = 10.0,
-        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
+        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
+        blank_edge_protection: bool = True,
+        ratio_normalization: bool = False,
     ) -> tuple[np.ndarray, list[ImageFragment]]:
     # use a dictionary to track active blocks by a unique ID
+    n = len(processed_fragments)
     blocks = {i: {**frag, 'strips': [frag['cropped_data']]} for i, frag in enumerate(processed_fragments)}
+    next_id = n
+
+    # compute raw pairwise dissimilarity matrix
+    raw_matrix = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                raw_matrix[i, j] = score_function(blocks[i], blocks[j])
+
+    # optional Pomeranz ratio normalization
+    score_matrix = normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
+    
+    # populate active score dictionary (applying blank-edge protection if enabled)
     scores = {}
-    next_id = len(blocks)
-
-    active_ids = list(blocks.keys())
-
-    # initialize the score matrix once
-    for i in active_ids:
-        for j in active_ids:
+    for i in range(n):
+        right_blank = blank_edge_protection and is_blank_edge(blocks[i]['right_chain'], variance_threshold)
+        for j in range(n):
             if i == j:
                 continue
-            
-            right_edge = blocks[i]['right_chain']
-            left_edge = blocks[j]['left_chain']
-            
-            # limit considered edges only to those with significant variance
-            if np.var(right_edge) < variance_threshold or np.var(left_edge) < variance_threshold:
-                scores[(i, j)] = float('inf')
-            else:
-                scores[(i, j)] = score_function(blocks[i], blocks[j])
+            left_blank = blank_edge_protection and is_blank_edge(blocks[j]['left_chain'], variance_threshold)
+            scores[(i, j)] = float('inf') if (right_blank or left_blank) else float(score_matrix[i, j])
 
     # iteratively merge the best matches
     while len(blocks) > 1:
@@ -490,7 +539,10 @@ def reconstruct_atsp_ortools(
     processed_fragments: list[dict],
     time_limit_seconds: int = 2,
     use_anchor: bool = False,
-    score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
+    score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
+    blank_edge_protection: bool = False,
+    variance_threshold: float = 10.0,
+    ratio_normalization: bool = False,
 ) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Reconstructs strips by solving an Asymmetric TSP with a dummy node
@@ -498,25 +550,43 @@ def reconstruct_atsp_ortools(
     """
     n = len(processed_fragments)
     if n == 1:
-        return processed_fragments[0]['cropped_data']
+        return combine_horizontal_strips([processed_fragments[0]['cropped_data']])
 
     # Node n is the dummy node representing the open ends of the image
     dummy_idx = n
     num_nodes = n + 1
 
-    # Build integer cost matrix (OR-Tools requires int costs)
-    cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
+    # compute raw pairwise dissimilarities
+    raw_matrix = np.zeros((n, n), dtype=np.float64)
     for i in range(n):
         for j in range(n):
             if i != j:
-                cost_matrix[i, j] = int(round(
-                    score_function(processed_fragments[i], processed_fragments[j])
-                ))
+                raw_matrix[i, j] = score_function(processed_fragments[i], processed_fragments[j])
 
-    # Optional: force left anchor instead of using dummy
+    # optional ratio normalization (scale by 1000 to preserve float precision in int64)
+    if ratio_normalization:
+        score_matrix = normalize_scores_ratio(raw_matrix) * 1000.0
+    else:
+        score_matrix = raw_matrix
+
+    # build integer cost matrix for OR-Tools (OR-Tools requires int costs)
+    cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
+    cost_matrix[:n, :n] = np.rint(score_matrix).astype(np.int64)
+    np.fill_diagonal(cost_matrix, 0)
+
+    if blank_edge_protection:
+        right_blank = [is_blank_edge(f['right_chain'], variance_threshold) for f in processed_fragments]
+        left_blank = [is_blank_edge(f['left_chain'], variance_threshold) for f in processed_fragments]
+        blank_penalty = max(1, int(cost_matrix.max())) + 1
+
+        for i in range(n):
+            for j in range(n):
+                if i != j and (right_blank[i] or left_blank[j]):
+                    cost_matrix[i, j] += blank_penalty
+
     if use_anchor:
-        left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
-        big_cost = int(cost_matrix.max()) * n + 1
+        left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="left")
+        big_cost = max(1, int(cost_matrix.max())) * n + 1
         for j in range(n):
             if j != left_anchor_idx:
                 cost_matrix[dummy_idx, j] = big_cost
@@ -546,7 +616,13 @@ def reconstruct_atsp_ortools(
     if not solution:
         # Fallback if solver fails to find a solution within the time limit
         print("failed to find an ATSP solution within the time limit; using fallback instead")
-        return reconstruct_best_matches_recursively(processed_fragments.copy(), score_function=score_function)
+        return reconstruct_best_matches_recursively(
+            processed_fragments.copy(),
+            score_function=score_function,
+            blank_edge_protection=blank_edge_protection,
+            variance_threshold=variance_threshold,
+            ratio_normalization=ratio_normalization,
+        )
 
     # Extract strip order, skipping the dummy node
     order = []
@@ -561,6 +637,11 @@ def reconstruct_atsp_ortools(
     reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
     
     return reconstructed_image, reconstructed_fragments
+
+
+# ====================================
+# FULL PIPELINE ORCHESTRATION
+# ====================================
 
 
 def process_fragments(
@@ -660,6 +741,9 @@ def run_pairwise(
     blur_fraction: float = 0.5,
     scoring_norm: str = "L1",
     mgc_cols: int = 5,
+    blank_edge_protection: bool = True,
+    variance_threshold: float = 10.0,
+    ratio_normalization: bool = False,
 ):
     processed_fragments = process_fragments(fragments, mgc_cols=mgc_cols)
     if not processed_fragments:
@@ -667,9 +751,20 @@ def run_pairwise(
 
     match matching_algorithm:
         case "ortools":
-            reconstruction_function = partial(reconstruct_atsp_ortools, use_anchor=use_anchor)
+            reconstruction_function = partial(
+                reconstruct_atsp_ortools,
+                use_anchor=use_anchor,
+                blank_edge_protection=blank_edge_protection,
+                variance_threshold=variance_threshold,
+                ratio_normalization=ratio_normalization,
+            )
         case "greedy recursive":
-            reconstruction_function = reconstruct_best_matches_recursively
+            reconstruction_function = partial(
+                reconstruct_best_matches_recursively,
+                blank_edge_protection=blank_edge_protection,
+                variance_threshold=variance_threshold,
+                ratio_normalization=ratio_normalization,
+            )
         case "append to anchor":
             match anchor:
                 case "left":
@@ -677,13 +772,22 @@ def run_pairwise(
                 case "right":
                     reconstruction_function = reconstruct_append_from_right
                 case "both":
-                    reconstruction_function = reconstruct_append_from_both_sides
+                    reconstruction_function = partial(
+                        reconstruct_append_from_both_sides,
+                        blank_edge_protection=blank_edge_protection,
+                        variance_threshold=variance_threshold,
+                    )
                 case _:
                     print(f"Unknown anchor '{anchor}'. Defaulting to left.")
                     reconstruction_function = reconstruct_append_from_left
         case _:
             print(f"Unknown matching algorithm '{matching_algorithm}'. Defaulting to greedy recursive.")
-            reconstruction_function = reconstruct_best_matches_recursively
+            reconstruction_function = partial(
+                reconstruct_best_matches_recursively,
+                blank_edge_protection=blank_edge_protection,
+                variance_threshold=variance_threshold,
+                ratio_normalization=ratio_normalization,
+            )
 
     match scoring_function:
         case "compare edge pixels":
