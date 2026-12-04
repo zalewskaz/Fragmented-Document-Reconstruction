@@ -508,7 +508,7 @@ if __name__ == "__main__":
         {
             "reconstruct_name": "Pairwise MGC+ATSP",
             "reconstruct_fn": run_pairwise,
-            "reconstruct_params": {"matching_algorithm": "ortools", 
+            "reconstruct_params": {"matching_algorithm": "atsp", 
                                     "scoring_function": "mahalanobis gradient compatibility", 
                                     "use_anchor": False,
                                     "blank_edge_protection": True,

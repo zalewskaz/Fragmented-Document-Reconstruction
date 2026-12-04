@@ -827,7 +827,7 @@ def run_pairwise(
         return None
 
     match matching_algorithm:
-        case "ortools":
+        case "atsp":
             reconstruction_function = partial(
                 reconstruct_atsp_ortools,
                 use_anchor=use_anchor,
