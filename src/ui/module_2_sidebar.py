@@ -410,6 +410,17 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     row=4, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w"
                 )
 
+                # Row 5: Best buddies checkbox
+                self.use_best_buddies_var = ctk.BooleanVar(value=False)
+                self.use_best_buddies_checkbox = ctk.CTkCheckBox(
+                    algo_box,
+                    text="best buddies",
+                    variable=self.use_best_buddies_var,
+                )
+                self.use_best_buddies_checkbox.grid(
+                    row=5, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w"
+                )
+
                 def _update_algo_controls(_=None):
                     algo = self.matching_algo_dropdown.get()
                     anchor_side = self.anchor_side_dropdown.get()
@@ -419,14 +430,17 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     self.anchor_side_dropdown.grid_remove()
                     self.blank_edge_protection_checkbox.grid_remove()
                     self.ratio_normalization_checkbox.grid_remove()
+                    self.use_best_buddies_checkbox.grid_remove()
 
                     if algo == "ortools":
                         self.use_anchor_checkbox.grid()
                         self.blank_edge_protection_checkbox.grid()
                         self.ratio_normalization_checkbox.grid()
+                        self.use_best_buddies_checkbox.grid()
                     elif algo == "greedy recursive":
                         self.blank_edge_protection_checkbox.grid()
                         self.ratio_normalization_checkbox.grid()
+                        self.use_best_buddies_checkbox.grid()
                     elif algo == "append to anchor":
                         self._anchor_side_label.grid()
                         self.anchor_side_dropdown.grid()
@@ -654,9 +668,11 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     params["use_anchor"] = bool(self.use_anchor_var.get())
                     params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
                     params["ratio_normalization"] = bool(self.ratio_normalization_var.get())
+                    params["use_best_buddies"] = bool(self.use_best_buddies_var.get())
                 elif matching_algo == "greedy recursive":
                     params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
                     params["ratio_normalization"] = bool(self.ratio_normalization_var.get())
+                    params["use_best_buddies"] = bool(self.use_best_buddies_var.get())
                 elif matching_algo == "append to anchor":
                     anchor_side = self.anchor_side_dropdown.get()
                     params["anchor"] = anchor_side

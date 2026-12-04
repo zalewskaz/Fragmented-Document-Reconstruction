@@ -286,6 +286,119 @@ def combine_horizontal_strips(
     reconstructed_image = np.hstack(images_to_combine)
     return reconstructed_image, reconstructed_fragments
 
+# ====================
+# BEST-BUDDIES HELPERS
+# ====================
+
+def _build_blocks_and_scores(
+    processed_fragments: list[dict],
+    score_function: Callable[[dict, dict], float],
+    blank_edge_protection: bool = True,
+    variance_threshold: float = 10.0,
+    ratio_normalization: bool = False,
+) -> tuple[dict[int, dict], dict[tuple[int, int], float], int]:
+    n = len(processed_fragments)
+    blocks = {
+        i: {**frag, 'strips': frag.get('strips', [frag['cropped_data']])}
+        for i, frag in enumerate(processed_fragments)
+    }
+
+    raw_matrix = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                raw_matrix[i, j] = score_function(blocks[i], blocks[j])
+
+    score_matrix = normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
+
+    scores: dict[tuple[int, int], float] = {}
+    for i in range(n):
+        right_blank = blank_edge_protection and is_blank_edge(blocks[i]['right_chain'], variance_threshold)
+        for j in range(n):
+            if i == j:
+                continue
+            left_blank = blank_edge_protection and is_blank_edge(blocks[j]['left_chain'], variance_threshold)
+            scores[(i, j)] = float('inf') if (right_blank or left_blank) else float(score_matrix[i, j])
+
+    return blocks, scores, n
+
+
+def _merge_block_pair(
+    blocks: dict[int, dict],
+    scores: dict[tuple[int, int], float],
+    left_id: int,
+    right_id: int,
+    next_id: int,
+) -> tuple[dict[tuple[int, int], float], int]:
+    left_block = blocks.pop(left_id)
+    right_block = blocks.pop(right_id)
+
+    new_block = {
+        'cropped_data': np.hstack((left_block['cropped_data'], right_block['cropped_data'])),
+        'strips': left_block['strips'] + right_block['strips'],
+        'left_chain': left_block['left_chain'],
+        'right_chain': right_block['right_chain'],
+        'pred_left_chain': left_block['pred_left_chain'],
+        'pred_right_chain': right_block['pred_right_chain'],
+        'left_chain_blurred': left_block['left_chain_blurred'],
+        'right_chain_blurred': right_block['right_chain_blurred'],
+        'pred_left_chain_blurred': left_block['pred_left_chain_blurred'],
+        'pred_right_chain_blurred': right_block['pred_right_chain_blurred'],
+        'mgc_left_mean': left_block['mgc_left_mean'],
+        'mgc_left_var': left_block['mgc_left_var'],
+        'mgc_right_mean': right_block['mgc_right_mean'],
+        'mgc_right_var': right_block['mgc_right_var'],
+    }
+
+    new_id = next_id
+    for other_id in blocks.keys():
+        scores[(new_id, other_id)] = scores[(right_id, other_id)]
+        scores[(other_id, new_id)] = scores[(other_id, left_id)]
+
+    scores = {
+        pair: score
+        for pair, score in scores.items()
+        if pair[0] not in (left_id, right_id) and pair[1] not in (left_id, right_id)
+    }
+    blocks[new_id] = new_block
+    return scores, next_id + 1
+
+
+def _merge_best_buddies(
+    blocks: dict[int, dict],
+    scores: dict[tuple[int, int], float],
+    next_id: int,
+) -> tuple[dict[tuple[int, int], float], int]:
+    """Iteratively merges mutual best-match pairs (lowest score first)."""
+    while len(blocks) > 1:
+        best_right: dict[int, tuple[int, float]] = {}
+        best_left: dict[int, tuple[int, float]] = {}
+
+        for (i, j), score in scores.items():
+            if score == float('inf'):
+                continue
+            if i not in best_right or score < best_right[i][1]:
+                best_right[i] = (j, score)
+            if j not in best_left or score < best_left[j][1]:
+                best_left[j] = (i, score)
+
+        best_buddy_pair = None
+        best_buddy_score = float('inf')
+
+        for i, (j, score) in best_right.items():
+            if j in best_left and best_left[j][0] == i and score < best_buddy_score:
+                best_buddy_score = score
+                best_buddy_pair = (i, j)
+
+        if best_buddy_pair is None:
+            break
+
+        scores, next_id = _merge_block_pair(
+            blocks, scores, best_buddy_pair[0], best_buddy_pair[1], next_id
+        )
+
+    return scores, next_id
+
 
 # ====================================
 # PIECE-MATCHING ALGORITHMS
@@ -441,93 +554,37 @@ def reconstruct_best_matches_recursively(
         score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
         blank_edge_protection: bool = True,
         ratio_normalization: bool = False,
+        use_best_buddies: bool = False,
     ) -> tuple[np.ndarray, list[ImageFragment]]:
-    # use a dictionary to track active blocks by a unique ID
-    n = len(processed_fragments)
-    blocks = {i: {**frag, 'strips': [frag['cropped_data']]} for i, frag in enumerate(processed_fragments)}
-    next_id = n
+    blocks, scores, next_id = _build_blocks_and_scores(
+        processed_fragments,
+        score_function=score_function,
+        blank_edge_protection=blank_edge_protection,
+        variance_threshold=variance_threshold,
+        ratio_normalization=ratio_normalization,
+    )
 
-    # compute raw pairwise dissimilarity matrix
-    raw_matrix = np.zeros((n, n), dtype=np.float64)
-    for i in range(n):
-        for j in range(n):
-            if i != j:
-                raw_matrix[i, j] = score_function(blocks[i], blocks[j])
+    # optional best buddies pass
+    if use_best_buddies:
+        scores, next_id = _merge_best_buddies(blocks, scores, next_id)
 
-    # optional Pomeranz ratio normalization
-    score_matrix = normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
-    
-    # populate active score dictionary (applying blank-edge protection if enabled)
-    scores = {}
-    for i in range(n):
-        right_blank = blank_edge_protection and is_blank_edge(blocks[i]['right_chain'], variance_threshold)
-        for j in range(n):
-            if i == j:
-                continue
-            left_blank = blank_edge_protection and is_blank_edge(blocks[j]['left_chain'], variance_threshold)
-            scores[(i, j)] = float('inf') if (right_blank or left_blank) else float(score_matrix[i, j])
-
-    # iteratively merge the best matches
+    # standard greedy merge on remaining blocks
     while len(blocks) > 1:
-        # find the best valid pair in the matrix
         best_pair = None
         best_score = float('inf')
-        
+
         for pair, score in scores.items():
             if score < best_score:
                 best_score = score
                 best_pair = pair
-                
-        # if no valid textured matches remain, stop merging
+
         if best_pair is None:
             break
-            
-        left_id, right_id = best_pair
-        
-        # create the new combined block
-        left_block = blocks[left_id]
-        right_block = blocks[right_id]
-        
-        new_block = {
-            'cropped_data': np.hstack((left_block['cropped_data'], right_block['cropped_data'])),
-            'strips': left_block['strips'] + right_block['strips'],
-            'left_chain': left_block['left_chain'],
-            'right_chain': right_block['right_chain'],
-            'pred_left_chain': left_block['pred_left_chain'],
-            'pred_right_chain': right_block['pred_right_chain'],
-            'left_chain_blurred': left_block['left_chain_blurred'],
-            'right_chain_blurred': right_block['right_chain_blurred'],
-            'pred_left_chain_blurred': left_block['pred_left_chain_blurred'],
-            'pred_right_chain_blurred': right_block['pred_right_chain_blurred'],
-            'mgc_left_mean': left_block['mgc_left_mean'],
-            'mgc_left_var': left_block['mgc_left_var'],
-            'mgc_right_mean': right_block['mgc_right_mean'],
-            'mgc_right_var': right_block['mgc_right_var'],
-        }
-        
-        new_id = next_id
-        next_id += 1
-        
-        # remove the old blocks from active tracking
-        del blocks[left_id]
-        del blocks[right_id]
-        
-        # inherit scores for the new block
-        for other_id in blocks.keys():
-            # attaching 'other' to the RIGHT of our new block uses the right block's old right edge
-            scores[(new_id, other_id)] = scores[(right_id, other_id)]
-            
-            # attaching 'other' to the LEFT of our new block uses the left block's old left edge
-            scores[(other_id, new_id)] = scores[(other_id, left_id)]
-            
-        # cleanup the score matrix: remove all entries containing the old IDs
-        scores = {pair: score for pair, score in scores.items() 
-                  if pair[0] not in (left_id, right_id) and pair[1] not in (left_id, right_id)}
-                  
-        # add the new block to our active tracking
-        blocks[new_id] = new_block
 
-    # fallback to append_from_left for remaining pieces (margins / blank edges)
+        scores, next_id = _merge_block_pair(
+            blocks, scores, best_pair[0], best_pair[1], next_id
+        )
+
     remaining_blocks = list(blocks.values())
     if len(remaining_blocks) == 1:
         return combine_horizontal_strips(remaining_blocks[0]['strips'])
@@ -537,20 +594,36 @@ def reconstruct_best_matches_recursively(
 
 def reconstruct_atsp_ortools(
     processed_fragments: list[dict],
-    time_limit_seconds: int = 2,
+    time_limit_seconds: int = 5,
     use_anchor: bool = False,
     score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
     blank_edge_protection: bool = False,
     variance_threshold: float = 10.0,
     ratio_normalization: bool = False,
+    use_best_buddies: bool = False,
 ) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Reconstructs strips by solving an Asymmetric TSP with a dummy node
     using Google OR-Tools.
     """
-    n = len(processed_fragments)
+    active_fragments = processed_fragments
+
+    # optional hard pre-merging of mutual best buddies into super-strips
+    if use_best_buddies and len(active_fragments) > 1:
+        blocks, scores, next_id = _build_blocks_and_scores(
+            active_fragments,
+            score_function=score_function,
+            blank_edge_protection=blank_edge_protection,
+            variance_threshold=variance_threshold,
+            ratio_normalization=ratio_normalization,
+        )
+        _merge_best_buddies(blocks, scores, next_id)
+        active_fragments = list(blocks.values())
+    
+    n = len(active_fragments)
     if n == 1:
-        return combine_horizontal_strips([processed_fragments[0]['cropped_data']])
+        strips = active_fragments[0].get('strips', [active_fragments[0]['cropped_data']])
+        return combine_horizontal_strips(strips)
 
     # Node n is the dummy node representing the open ends of the image
     dummy_idx = n
@@ -561,13 +634,10 @@ def reconstruct_atsp_ortools(
     for i in range(n):
         for j in range(n):
             if i != j:
-                raw_matrix[i, j] = score_function(processed_fragments[i], processed_fragments[j])
+                raw_matrix[i, j] = score_function(active_fragments[i], active_fragments[j])
 
     # optional ratio normalization (scale by 1000 to preserve float precision in int64)
-    if ratio_normalization:
-        score_matrix = normalize_scores_ratio(raw_matrix) * 1000.0
-    else:
-        score_matrix = raw_matrix
+    score_matrix = normalize_scores_ratio(raw_matrix) * 1000.0 if ratio_normalization else raw_matrix
 
     # build integer cost matrix for OR-Tools (OR-Tools requires int costs)
     cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
@@ -575,8 +645,8 @@ def reconstruct_atsp_ortools(
     np.fill_diagonal(cost_matrix, 0)
 
     if blank_edge_protection:
-        right_blank = [is_blank_edge(f['right_chain'], variance_threshold) for f in processed_fragments]
-        left_blank = [is_blank_edge(f['left_chain'], variance_threshold) for f in processed_fragments]
+        right_blank = [is_blank_edge(f['right_chain'], variance_threshold) for f in active_fragments]
+        left_blank = [is_blank_edge(f['left_chain'], variance_threshold) for f in active_fragments]
         blank_penalty = max(1, int(cost_matrix.max())) + 1
 
         for i in range(n):
@@ -585,7 +655,7 @@ def reconstruct_atsp_ortools(
                     cost_matrix[i, j] += blank_penalty
 
     if use_anchor:
-        left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="left")
+        left_anchor_idx, _ = find_best_anchor_idx(active_fragments, edge="left")
         big_cost = max(1, int(cost_matrix.max())) * n + 1
         for j in range(n):
             if j != left_anchor_idx:
@@ -617,14 +687,15 @@ def reconstruct_atsp_ortools(
         # Fallback if solver fails to find a solution within the time limit
         print("failed to find an ATSP solution within the time limit; using fallback instead")
         return reconstruct_best_matches_recursively(
-            processed_fragments.copy(),
+            active_fragments.copy(),
             score_function=score_function,
             blank_edge_protection=blank_edge_protection,
             variance_threshold=variance_threshold,
             ratio_normalization=ratio_normalization,
+            use_best_buddies=False,  # already pre-merged
         )
 
-    # Extract strip order, skipping the dummy node
+    # Extract strip order, unpacking any pre-merged super-strips
     order = []
     index = routing.Start(0)
     while not routing.IsEnd(index):
@@ -633,10 +704,15 @@ def reconstruct_atsp_ortools(
             order.append(node)
         index = solution.Value(routing.NextVar(index))
 
-    images_to_combine = [processed_fragments[i]['cropped_data'] for i in order]
-    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
-    
-    return reconstructed_image, reconstructed_fragments
+    images_to_combine = []
+    for i in order:
+        block = active_fragments[i]
+        if 'strips' in block:
+            images_to_combine.extend(block['strips'])
+        else:
+            images_to_combine.append(block['cropped_data'])
+
+    return combine_horizontal_strips(images_to_combine)
 
 
 # ====================================
@@ -744,6 +820,7 @@ def run_pairwise(
     blank_edge_protection: bool = True,
     variance_threshold: float = 10.0,
     ratio_normalization: bool = False,
+    use_best_buddies: bool = False
 ):
     processed_fragments = process_fragments(fragments, mgc_cols=mgc_cols)
     if not processed_fragments:
@@ -757,6 +834,7 @@ def run_pairwise(
                 blank_edge_protection=blank_edge_protection,
                 variance_threshold=variance_threshold,
                 ratio_normalization=ratio_normalization,
+                use_best_buddies=use_best_buddies
             )
         case "greedy recursive":
             reconstruction_function = partial(
@@ -764,6 +842,7 @@ def run_pairwise(
                 blank_edge_protection=blank_edge_protection,
                 variance_threshold=variance_threshold,
                 ratio_normalization=ratio_normalization,
+                use_best_buddies=use_best_buddies
             )
         case "append to anchor":
             match anchor:
@@ -787,6 +866,7 @@ def run_pairwise(
                 blank_edge_protection=blank_edge_protection,
                 variance_threshold=variance_threshold,
                 ratio_normalization=ratio_normalization,
+                use_best_buddies=use_best_buddies
             )
 
     match scoring_function:
