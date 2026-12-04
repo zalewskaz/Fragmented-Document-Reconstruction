@@ -15,7 +15,7 @@ import processing.fragment_rotation as fragment_rotation
 import processing.fragment_straightening as fragment_straightening
 from models import SplittingMethod, ProjectSession, ImageFragment, RotationOption
 from models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
-from reconstruction_algorithms import run_emd, run_evolution_cluster, run_rectangles
+from reconstruction_algorithms import run_emd, run_evolution_cluster, run_rectangles, run_pairwise
 from reconstruction_algorithms.nn_models import default_device, load_edge_model
 from ui.module_2_sidebar import SidebarFrameModule2
 from utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
@@ -642,6 +642,8 @@ class MainWindow(ctk.CTk):
                     image, fragments_in_reconstructed = run_emd(fragments, **params)
                 case ReconstructingMethod.EVOLUTION:
                     image, fragments_in_reconstructed = run_evolution_cluster(fragments, **params)
+                case ReconstructingMethod.PAIRWISE:
+                    image, fragments_in_reconstructed = run_pairwise(fragments, **params)
                 case ReconstructingMethod.RECTANGLES:
                     device = default_device()
                     if self.edge_model is None:

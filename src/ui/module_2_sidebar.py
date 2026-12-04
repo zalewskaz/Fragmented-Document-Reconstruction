@@ -360,6 +360,105 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     variable=self.emd_force_attach_var,
                 )
                 self.emd_force_attach_checkbox.grid(row=3, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w")
+            
+            case ReconstructingMethod.PAIRWISE:
+                row = 0
+
+                # --- Frame 1: Matching algorithm options ---
+                algo_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Matching algorithm options:",
+                    [],
+                    pad_last=False,
+                )
+
+                # Conditional controls (both occupy row 2, shown/hidden based on selection)
+                self.use_anchor_var = ctk.BooleanVar(value=False)
+                self.use_anchor_checkbox = ctk.CTkCheckBox(
+                    algo_box,
+                    text="use anchor",
+                    variable=self.use_anchor_var,
+                )
+                self.use_anchor_checkbox.grid(row=2, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w")
+
+                self._anchor_side_label = ctk.CTkLabel(
+                    algo_box,
+                    text="Anchor:",
+                )
+                self._anchor_side_label.grid(row=2, column=0, padx=(8, 8), pady=(2, 10), sticky="w")
+
+                self.anchor_side_dropdown = ctk.CTkOptionMenu(
+                    algo_box,
+                    values=["left", "right", "both"],
+                )
+                self.anchor_side_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 10), sticky="ew")
+                self.anchor_side_dropdown.set("left")
+
+                def _on_matching_algo_change(choice: str):
+                    self.use_anchor_checkbox.grid_remove()
+                    self._anchor_side_label.grid_remove()
+                    self.anchor_side_dropdown.grid_remove()
+
+                    if choice == "ortools":
+                        self.use_anchor_checkbox.grid()
+                    elif choice == "append to anchor":
+                        self._anchor_side_label.grid()
+                        self.anchor_side_dropdown.grid()
+
+                ctk.CTkLabel(
+                    algo_box,
+                    text="Matching algorithm:",
+                ).grid(row=1, column=0, padx=(8, 8), pady=(2, 6), sticky="w")
+
+                self.matching_algo_dropdown = ctk.CTkOptionMenu(
+                    algo_box,
+                    values=["ortools", "greedy recursive", "append to anchor"],
+                    command=_on_matching_algo_change,
+                )
+                self.matching_algo_dropdown.grid(row=1, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
+                self.matching_algo_dropdown.set("greedy recursive")
+                _on_matching_algo_change("greedy recursive")
+                row += 1
+
+                # --- Frame 2: Match scoring options ---
+                scoring_specs = [
+                    ("Blur fraction:", "blur_fraction_entry", 0.5, 0.0, 1.0, 0.1),
+                ]
+                scoring_box = add_boxed_section(
+                    self.dynamic_params_frame,
+                    row,
+                    "Match scoring options:",
+                    scoring_specs,
+                    pad_last=False,
+                )
+
+                self._blur_fraction_widgets = scoring_box.grid_slaves(row=1)
+                for widget in self._blur_fraction_widgets:
+                    widget.grid(row=2)
+
+                def _on_scoring_function_change(choice: str):
+                    if choice == "compare edge pixels":
+                        for widget in self._blur_fraction_widgets:
+                            widget.grid()
+                    else:
+                        for widget in self._blur_fraction_widgets:
+                            widget.grid_remove()
+
+                ctk.CTkLabel(
+                    scoring_box,
+                    text="Scoring function:",
+                ).grid(row=1, column=0, padx=(8, 8), pady=(2, 6), sticky="w")
+
+                self.scoring_function_dropdown = ctk.CTkOptionMenu(
+                    scoring_box,
+                    values=["compare edge pixels", "mahalanobis gradient compatibility"],
+                    command=_on_scoring_function_change,
+                )
+                self.scoring_function_dropdown.grid(row=1, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
+                self.scoring_function_dropdown.set("compare edge pixels")
+                row += 1
+
 
             case ReconstructingMethod.RECTANGLES:
                 def add_dropdown(row, label_text, values):
@@ -484,6 +583,23 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     "force_attach_orphans": bool(self.emd_force_attach_var.get()),
                     "seeds_per_pair": get_val(self.emd_seeds_entry, int, 24),
                 }
+
+            case ReconstructingMethod.PAIRWISE.value:
+                matching_algo = self.matching_algo_dropdown.get()
+                scoring_function = self.scoring_function_dropdown.get()
+
+                params = {
+                    "matching_algorithm": matching_algo,
+                    "scoring_function": scoring_function,
+                }
+
+                if matching_algo == "ortools":
+                    params["use_anchor"] = bool(self.use_anchor_var.get())
+                elif matching_algo == "append to anchor":
+                    params["anchor"] = self.anchor_side_dropdown.get()
+
+                if scoring_function == "compare edge pixels":
+                    params["blur_fraction"] = get_val(self.blur_fraction_entry, float, 0.5)
 
             case ReconstructingMethod.RECTANGLES.value:
                 params = {
