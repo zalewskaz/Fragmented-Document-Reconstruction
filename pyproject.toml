@@ -11,6 +11,7 @@ dependencies = [
     "ortools>=9.15.6755",
     "pillow>=9.0.0",
     # fragment_orientation uses parts of rapidocr that may change in a newer version
+    "rapidfuzz>=3.14.7",
     "rapidocr>=3.10,<3.11",
     "scipy>=1.18.1",
     "torch>=2.15.0",

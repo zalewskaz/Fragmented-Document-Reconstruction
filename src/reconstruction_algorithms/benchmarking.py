@@ -27,15 +27,16 @@ from models import (
     SplittingMethod,
 )
 from processing import extract_fragments, get_fragment_contours
-from reconstruction_algorithms import emd_matching, run_evolution_cluster
+from reconstruction_algorithms import emd_matching, run_evolution_cluster, run_pairwise
 from src.processing import mask_generator, image_splitter
 from utils import read_image
 
-try:
-    from scipy.optimize import linear_sum_assignment
-except ImportError:
-    linear_sum_assignment = None
+from scipy.optimize import linear_sum_assignment
+from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+from rapidfuzz.distance import Levenshtein
 
+_OCR_ENGINE: RapidOCR | None = None
+_ORIG_OCR_CACHE: dict[Path, str] = {}
 
 def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray]:
     """Extracts translation- and rotation-invariant shape + ink descriptors from a BGRA fragment."""
@@ -255,6 +256,87 @@ def full_location_and_rotation(
 
     return best_breakdown
 
+# def _get_ocr_engine() -> RapidOCR:
+#     global _OCR_ENGINE
+#     if _OCR_ENGINE is None:
+#         _OCR_ENGINE = RapidOCR(
+#             params={
+#                 "Det.limit_side_len": 1600,
+#                 "Det.box_thresh": 0.3,
+#                 "Det.thresh": 0.25,
+#             }
+#         )
+#     return _OCR_ENGINE
+
+def _get_ocr_engine() -> RapidOCR:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        _OCR_ENGINE = RapidOCR(
+            params={
+                # Prevents noisy lines from being accidentally flipped into gibberish
+                "Global.use_cls": False,
+                # Prevents low-confidence lines from being silently dropped (default is 0.5)
+                "Global.text_score": 0.2,
+                # Detection resolution & thresholds
+                "Det.limit_side_len": 1600,
+                "Det.box_thresh": 0.3,
+                "Det.thresh": 0.25,
+                # Slightly expands detected boxes so tall/faint letters aren't clipped
+                "Det.unclip_ratio": 1.8,
+            }
+        )
+    return _OCR_ENGINE
+
+def _prepare_image_for_ocr(image: np.ndarray) -> np.ndarray:
+    """Converts grayscale or BGRA images to 3-channel BGR (compositing alpha onto white)."""
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.shape[2] == 4:
+        alpha = image[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = image[:, :, :3].astype(np.float32)
+        white_bg = np.full_like(rgb, 255.0)
+        return (rgb * alpha + white_bg * (1.0 - alpha)).astype(np.uint8)
+    return image
+
+def extract_ocr_text(image: np.ndarray) -> str:
+    """Runs RapidOCR on an image and returns whitespace-normalized text."""
+    engine = _get_ocr_engine()
+    ocr_input = _prepare_image_for_ocr(image)
+    output = engine(ocr_input)
+    txts = output.txts or []
+    return " ".join(" ".join(txts).split())
+
+def ocr_edit_distance_metric(
+    original_image: np.ndarray,
+    reconstructed_image: np.ndarray,
+    orig_cache_key: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Compares OCR text of the original and reconstructed images using edit distance.
+    Returns raw edit distance and Character Error Rate (CER = edit_dist / len(orig_text)).
+    """
+    if orig_cache_key is not None and orig_cache_key in _ORIG_OCR_CACHE:
+        orig_text = _ORIG_OCR_CACHE[orig_cache_key]
+    else:
+        orig_text = extract_ocr_text(original_image)
+        if orig_cache_key is not None:
+            _ORIG_OCR_CACHE[orig_cache_key] = orig_text
+
+    rec_text = extract_ocr_text(reconstructed_image)
+    edit_dist = Levenshtein.distance(orig_text, rec_text)
+
+    if orig_text:
+        cer = edit_dist / len(orig_text)
+    else:
+        cer = 0.0 if not rec_text else 1.0
+
+    return {
+        "ocr_edit_dist": edit_dist,
+        "ocr_cer": cer,
+        "orig_text": orig_text,
+        "rec_text": rec_text,
+    }
+
 def _format_params(params: dict[str, Any] | None) -> str:
     if not params:
         return "default"
@@ -274,7 +356,7 @@ def run_single_benchmark(
     seed: int = 42,
     w_loc: float = 1.0,
     w_rot: float = 2.0,
-) -> tuple[dict[str, Any], np.ndarray]:
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Runs a full cut -> scatter -> extract -> reconstruct benchmark and returns a flat metric row."""
     random.seed(seed)
     np.random.seed(seed)
@@ -310,12 +392,17 @@ def run_single_benchmark(
         w_rot=w_rot,
         max_loc_error=max_loc_err,
     )
+    ocr_metrics = ocr_edit_distance_metric(
+        image,
+        reconstructed_image,
+        orig_cache_key=image_path,
+    )
 
     n_orig = len(original_fragments)
     n_ext = len(extracted_fragments)
     frag_ratio = (n_ext / n_orig) if n_orig > 0 else 0.0
 
-    return {
+    row_dict = {
         "doc_id": image_path.stem,
         "seed": seed,
         "splitting": f"{splitting_method.value} ({_format_params(splitting_params)})",
@@ -331,7 +418,19 @@ def run_single_benchmark(
         "loc_err_px": round(pose_metrics["loc_err_px"], 2),
         "rot_err_deg": round(pose_metrics["rot_err_deg"], 2),
         "combined_score": round(pose_metrics["combined_score"], 2),
-    }, reconstructed_image
+        "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
+        "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
+    }
+
+    ocr_debug = {
+        "reconstruct": reconstruct_name,
+        "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
+        "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
+        "orig_text": ocr_metrics["orig_text"],
+        "rec_text": ocr_metrics["rec_text"],
+    }
+
+    return row_dict, reconstructed_image, ocr_debug
 
 
 def format_results_table(rows: list[dict[str, Any]]) -> str:
@@ -372,6 +471,24 @@ def format_results_table(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def save_ocr_debug(ocr_logs: list[dict[str, Any]], out_path: Path) -> None:
+    if not ocr_logs:
+        return
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, mode="w", encoding="utf-8") as f:
+        f.write("=== ORIGINAL OCR TEXT ===\n")
+        f.write(f"(length: {len(ocr_logs[0]['orig_text'])})\n")
+        f.write(ocr_logs[0]["orig_text"] + "\n\n")
+
+        for log in ocr_logs:
+            f.write(
+                f"=== {log['reconstruct']} | "
+                f"edit_dist={log['ocr_edit_dist']} | cer={log['ocr_cer']} | "
+                f"length={len(log['rec_text'])} ===\n"
+            )
+            f.write(log["rec_text"] + "\n\n")
+
+
 def save_results_csv(rows: list[dict[str, Any]], csv_path: Path) -> None:
     """Saves benchmark result rows to a CSV file (column names match dict keys)."""
     if not rows:
@@ -389,24 +506,47 @@ if __name__ == "__main__":
 
     scenarios = [
         {
-            "reconstruct_name": "Partial EMD",
-            "reconstruct_fn": emd_matching.run_emd,
-            "reconstruct_params": {"cut_mode": "auto"},
+            "reconstruct_name": "Pairwise MGC+ATSP",
+            "reconstruct_fn": run_pairwise,
+            "reconstruct_params": {"matching_algorithm": "ortools", 
+                                    "scoring_function": "mahalanobis gradient compatibility", 
+                                    "use_anchor": False,
+                                    "blank_edge_protection": True,
+                                    "ratio_normalization": False,
+                                    "use_best_buddies": False,}
         },
         {
-            "reconstruct_name": "Evolutionary GA",
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {"generations": 300, "pop_size": 150},
+            "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
+            "reconstruct_fn": run_pairwise,
+            "reconstruct_params": {"matching_algorithm": "greedy recursive", 
+                                    "scoring_function": "compare edge pixels", 
+                                    "blur_fraction": 0.5,
+                                    "scoring_norm": "L1",
+                                    "blank_edge_protection": True,
+                                    "ratio_normalization": False,
+                                    "use_best_buddies": False,}
         },
+        # {
+        #     "reconstruct_name": "Partial EMD",
+        #     "reconstruct_fn": emd_matching.run_emd,
+        #     "reconstruct_params": {"cut_mode": "auto"},
+        # },
+        # {
+        #     "reconstruct_name": "Evolutionary GA",
+        #     "reconstruct_fn": run_evolution_cluster,
+        #     "reconstruct_params": {"generations": 300, 
+        #                            "pop_size": 150},
+        # },
     ]
 
     results: list[dict[str, Any]] = []
     result_images = []
+    ocr_logs: list[dict[str, Any]] = []
     for cfg in scenarios:
-        row, result_image = run_single_benchmark(
+        row, result_image, ocr_debug = run_single_benchmark(
             image_path=doc_path,
-            splitting_method=SplittingMethod.VORONOI_POLYGONS,
-            splitting_params={"points_n": 5},
+            splitting_method=SplittingMethod.EVEN_VERTICAL,
+            splitting_params={"strips_vertical_n": 10},
             extraction_method=ExtractionMethod.FLOOD_FILL,
             reconstruct_name=cfg["reconstruct_name"],
             reconstruct_fn=cfg["reconstruct_fn"],
@@ -416,6 +556,7 @@ if __name__ == "__main__":
             seed=42,
         )
         results.append(row)
+        ocr_logs.append(ocr_debug)
 
         label = f"Algorithm {cfg["reconstruct_name"]} | Score: {row["combined_score"]}"
         result_images.append((label, result_image))
@@ -433,4 +574,5 @@ if __name__ == "__main__":
 
     print("\n" + format_results_table(results))
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    # save_ocr_debug(ocr_logs, RESULTS_DIR / f"ocr_debug_{timestamp}.txt")
     # save_results_csv(results, RESULTS_DIR / f"benchmark_results_{timestamp}.csv")

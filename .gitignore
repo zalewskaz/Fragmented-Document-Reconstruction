@@ -20,3 +20,6 @@ Thumbs.db
 data/archives/
 data/train_docs/
 data/final_test/
+
+# debug / benchmarking results
+results/
