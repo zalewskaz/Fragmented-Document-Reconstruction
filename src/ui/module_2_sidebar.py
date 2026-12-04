@@ -449,11 +449,11 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
                 self.anchor_side_dropdown = ctk.CTkOptionMenu(
                     algo_box,
-                    values=["left", "right", "both"],
+                    values=["single_side", "both"],
                     command=_update_algo_controls,
                 )
                 self.anchor_side_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
-                self.anchor_side_dropdown.set("left")
+                self.anchor_side_dropdown.set("both")
 
                 ctk.CTkLabel(
                     algo_box,

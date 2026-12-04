@@ -6,63 +6,241 @@ from collections.abc import Callable
 from functools import partial
 
 # ======================
-# FRAGMENT PREPROCESSING
+# ANCHORING HELPERS
 # ======================
 
-def count_blank_columns(cropped_data: np.ndarray, color_diff_threshold: int = 30, edge = "left") -> int:
+def count_blank_columns(
+    cropped_data: np.ndarray,
+    color_diff_threshold: int = 30,
+    edge: str = "left",
+    noise_tolerance_ratio: float = 0.05,
+) -> tuple[int, bool]:
     """
-    Counts contiguous blank columns starting from the chosen edge (left by default).
-    A column is blank if very few pixels differ significantly from the column's base color.
+    Counts contiguous blank columns starting from the chosen edge.
+    Returns (blank_count, is_fully_blank).
     """
     gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY)
-    
-    blank_count = 0
     h, w = gray.shape
-    
-    # allow up to 5% of the column's pixels to be dark spots (dust/noise)
-    noise_tolerance = h * 0.05 
-    
+    if w == 0:
+        return 0, True
+
+    blank_count = 0
+    noise_tolerance = h * noise_tolerance_ratio
+
     for col_idx in range(w):
-        if edge == "left": 
-            col_data = gray[:, col_idx]
-        else:
-            col_data = gray[:, w-1-col_idx]
-        
-        # calculate the base background color of this specific column
+        col_data = gray[:, col_idx] if edge == "left" else gray[:, w - 1 - col_idx]
         col_median = np.median(col_data)
-        
-        # count how many pixels differ from the base color to a large extent
         diff = np.abs(col_data.astype(np.int32) - int(col_median))
         outliers = np.count_nonzero(diff > color_diff_threshold)
-        
-        # if there are very few differing pixels, it's a blank column
+
         if outliers <= noise_tolerance:
             blank_count += 1
         else:
             break
-            
-    return blank_count
+
+    return blank_count, (blank_count == w)
 
 
-def find_best_anchor_idx(processed_fragments: list[dict], edge = "left", excluded_idx = -1):
-    best_anchor_idx = 0
-    max_blank_cols = -1
-    
-    for i, pf in enumerate(processed_fragments):
-        if i == excluded_idx: # do not consider excluded piece
-            continue
-        
-        # count how many contiguous background-color columns exist starting from the left edge
-        blank_cols = count_blank_columns(pf['cropped_data'], edge = edge) 
-        if blank_cols > max_blank_cols:
-            max_blank_cols = blank_cols
-            best_anchor_idx = i
+def _rank_anchor_candidates(
+    fragments: list[dict],
+    edge: str = "left",
+    min_blank_cols: int = 5,
+    excluded_indices: set[int] | None = None,
+) -> tuple[list[tuple[int, float, bool]], bool]:
+    """
+    Ranks candidate anchor pieces for a given edge from best to worst.
+    Uses a 3-tier strategy:
+      1. Standard blank-column count.
+      2. Relaxed noise tolerance if no piece exceeds min_blank_cols.
+      3. Lowest outer-edge variance (returned as negative variance so higher = better).
 
-    is_good_anchor = True
-    if max_blank_cols <= 5:
-        False
-    
-    return best_anchor_idx, is_good_anchor
+    Returns:
+      - ranked: list of (idx, score, is_fully_blank) sorted descending by score
+      - is_good_anchor: True if a genuine blank margin was found (Tier 1 or 2)
+    """
+    excluded = excluded_indices or set()
+    valid_indices = [i for i in range(len(fragments)) if i not in excluded]
+    if not valid_indices:
+        return [], False
+
+    # Tier 1 & Tier 2: blank-column detection (strict, then relaxed)
+    for noise_ratio, diff_thresh in ((0.05, 30), (0.15, 45)):
+        candidates = []
+        for i in valid_indices:
+            blank_cols, is_full = count_blank_columns(
+                fragments[i]['cropped_data'],
+                color_diff_threshold=diff_thresh,
+                edge=edge,
+                noise_tolerance_ratio=noise_ratio,
+            )
+            candidates.append((i, float(blank_cols), is_full))
+
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        if candidates[0][1] > min_blank_cols:
+            return candidates, True
+
+    # Tier 3: no blank margin found -> fall back to lowest outer-edge variance
+    chain_key = 'left_chain' if edge == "left" else 'right_chain'
+    candidates = [
+        (i, -float(np.var(fragments[i][chain_key])), False)
+        for i in valid_indices
+    ]
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    return candidates, False
+
+
+def find_best_anchor_idx(
+    processed_fragments: list[dict],
+    edge: str = "left",
+    excluded_indices: set[int] | None = None,
+    min_blank_cols: int = 5,
+) -> tuple[int, float, bool, bool]:
+    """
+    Returns (best_idx, best_score, is_fully_blank, is_good_anchor).
+    """
+    ranked, is_good = _rank_anchor_candidates(
+        processed_fragments,
+        edge=edge,
+        min_blank_cols=min_blank_cols,
+        excluded_indices=excluded_indices,
+    )
+    if not ranked:
+        raise ValueError("No eligible fragments available to select an anchor.")
+    best_idx, best_score, is_full = ranked[0]
+    return best_idx, best_score, is_full, is_good
+
+
+def choose_best_anchor_side(
+    processed_fragments: list[dict],
+    min_blank_cols: int = 5,
+) -> str:
+    """
+    Chooses 'left' or 'right' based on which side has the strongest anchor.
+    Breaks exact ties randomly.
+    """
+    _, left_score, _, left_good = find_best_anchor_idx(
+        processed_fragments, edge="left", min_blank_cols=min_blank_cols
+    )
+    _, right_score, _, right_good = find_best_anchor_idx(
+        processed_fragments, edge="right", min_blank_cols=min_blank_cols
+    )
+
+    if left_good != right_good:
+        return "left" if left_good else "right"
+    if left_score >= right_score:
+        return "left"
+    return "right"
+
+
+def extract_anchor_chain(
+    unmatched: list[dict],
+    edge: str = "left",
+    min_blank_cols: int = 5,
+) -> list[dict]:
+    """
+    Pops the best anchor from `unmatched` for `edge`. If the chosen anchor is
+    completely blank, continues anchoring onto that side until a piece with
+    non-empty columns is reached (or `unmatched` is exhausted).
+    """
+    chain: list[dict] = []
+    while unmatched:
+        idx, _, is_full, _ = find_best_anchor_idx(
+            unmatched, edge=edge, min_blank_cols=min_blank_cols
+        )
+        piece = unmatched.pop(idx)
+        if edge == "left":
+            chain.append(piece)
+        else:
+            chain.insert(0, piece)
+
+        if not is_full:
+            break
+
+    return chain
+
+
+def extract_both_side_anchors(
+    unmatched: list[dict],
+    min_blank_cols: int = 5,
+) -> tuple[list[dict], list[dict]]:
+    """
+    Selects and pops anchors for both left and right sides simultaneously.
+    Resolves single-piece conflicts by maximizing combined anchor quality
+    (comparing best_L + second_R vs second_L + best_R), and peels off any
+    fully blank pieces on either side until each frontier has content.
+    """
+    if not unmatched:
+        return [], []
+    if len(unmatched) == 1:
+        return [unmatched.pop(0)], []
+
+    left_ranked, left_good = _rank_anchor_candidates(
+        unmatched, edge="left", min_blank_cols=min_blank_cols
+    )
+    right_ranked, right_good = _rank_anchor_candidates(
+        unmatched, edge="right", min_blank_cols=min_blank_cols
+    )
+
+    best_l_idx, best_l_score, best_l_full = left_ranked[0]
+    best_r_idx, best_r_score, best_r_full = right_ranked[0]
+
+    if best_l_idx == best_r_idx:
+        # Conflict: evaluate both valid assignments using second-best candidates
+        sec_l_idx, sec_l_score, sec_l_full = left_ranked[1]
+        sec_r_idx, sec_r_score, sec_r_full = right_ranked[1]
+
+        if left_good != right_good:
+            pick_option_a = left_good
+        else:
+            pick_option_a = (best_l_score + sec_r_score) >= (sec_l_score + best_r_score)
+
+        if pick_option_a:
+            chosen_l_idx, chosen_l_full = best_l_idx, best_l_full
+            chosen_r_idx, chosen_r_full = sec_r_idx, sec_r_full
+        else:
+            chosen_l_idx, chosen_l_full = sec_l_idx, sec_l_full
+            chosen_r_idx, chosen_r_full = best_r_idx, best_r_full
+    else:
+        chosen_l_idx, chosen_l_full = best_l_idx, best_l_full
+        chosen_r_idx, chosen_r_full = best_r_idx, best_r_full
+
+    # Pop higher index first so the lower index doesn't shift
+    if chosen_l_idx > chosen_r_idx:
+        left_piece = unmatched.pop(chosen_l_idx)
+        right_piece = unmatched.pop(chosen_r_idx)
+    else:
+        right_piece = unmatched.pop(chosen_r_idx)
+        left_piece = unmatched.pop(chosen_l_idx)
+
+    assembled_left = [left_piece]
+    assembled_right = [right_piece]
+
+    # If either side's anchor is entirely blank, keep anchoring until we hit content
+    if chosen_l_full and unmatched:
+        assembled_left.extend(
+            extract_anchor_chain(unmatched, edge="left", min_blank_cols=min_blank_cols)
+        )
+    if chosen_r_full and unmatched:
+        assembled_right = (
+            extract_anchor_chain(unmatched, edge="right", min_blank_cols=min_blank_cols)
+            + assembled_right
+        )
+
+    return assembled_left, assembled_right
+
+
+def _unpack_strips(assembled: list[dict]) -> list[np.ndarray]:
+    images_to_combine: list[np.ndarray] = []
+    for block in assembled:
+        if 'strips' in block:
+            images_to_combine.extend(block['strips'])
+        else:
+            images_to_combine.append(block['cropped_data'])
+    return images_to_combine
+
+# ======================
+# FRAGMENT PREPROCESSING
+# ======================
 
 
 def blur_fragment_preserve_alpha(
@@ -104,6 +282,94 @@ def blur_fragment_preserve_alpha(
 def is_blank_edge(edge_chain: np.ndarray, variance_threshold: float = 10.0) -> bool:
     """Returns True if an edge has low pixel variance (likely a blank margin)."""
     return float(np.var(edge_chain)) < variance_threshold
+
+
+def process_fragments(
+    fragments_list: list[ImageFragment],
+    mgc_cols: int = 5,
+) -> list[dict]:
+    """
+    Pre-processes unrotated vertical strip fragments by cropping transparent
+    padding and extracting edge brightness chains, gradient extrapolations,
+    and MGC statistics.
+    """
+    if not fragments_list:
+        return []
+
+    def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
+        return cv2.cvtColor(
+            col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
+        ).flatten().astype(np.float32)
+
+    processed_fragments = []
+    for fragment in fragments_list:
+        data = fragment.data
+        blurred_data = blur_fragment_preserve_alpha(
+            fragment.data.copy(), ksize=(11, 11), sigma_x=50
+        )
+
+        # Extract the alpha channel to find the visible bounds
+        alpha = data[:, :, 3]
+        valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
+        if len(valid_cols) == 0:
+            continue  # Skip entirely transparent fragments
+
+        left_col_idx = valid_cols[0]
+        right_col_idx = valid_cols[-1]
+
+        # Crop the fragment data to remove transparent side padding
+        cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
+        cropped_blurred_data = blurred_data[:, left_col_idx:right_col_idx + 1, :]
+
+        # Extract left and right edge pixels (ignoring alpha for matching)
+        left_edge_bgr = cropped_data[:, 0, :3]
+        right_edge_bgr = cropped_data[:, -1, :3]
+        left_inner_bgr = cropped_data[:, 1, :3] if cropped_data.shape[1] > 1 else left_edge_bgr
+        right_inner_bgr = cropped_data[:, -2, :3] if cropped_data.shape[1] > 1 else right_edge_bgr
+
+        left_edge_blurred_bgr = cropped_blurred_data[:, 0, :3]
+        right_edge_blurred_bgr = cropped_blurred_data[:, -1, :3]
+        left_inner_blurred_bgr = cropped_blurred_data[:, 1, :3] if cropped_blurred_data.shape[1] > 1 else left_edge_blurred_bgr
+        right_inner_blurred_bgr = cropped_blurred_data[:, -2, :3] if cropped_blurred_data.shape[1] > 1 else right_edge_blurred_bgr
+
+        # Convert edges to 1D grayscale brightness chains
+        left_chain = to_gray_chain(left_edge_bgr)
+        right_chain = to_gray_chain(right_edge_bgr)
+        left_chain_blurred = to_gray_chain(left_edge_blurred_bgr)
+        right_chain_blurred = to_gray_chain(right_edge_blurred_bgr)
+
+        # Linear gradient extrapolation: 2 * edge - inner_neighbor
+        pred_left_chain = 2.0 * left_chain - to_gray_chain(left_inner_bgr)
+        pred_right_chain = 2.0 * right_chain - to_gray_chain(right_inner_bgr)
+        pred_left_chain_blurred = 2.0 * left_chain_blurred - to_gray_chain(left_inner_blurred_bgr)
+        pred_right_chain_blurred = 2.0 * right_chain_blurred - to_gray_chain(right_inner_blurred_bgr)
+
+        # MGC stats
+        mgc_left_mean, mgc_left_var = compute_border_gradient_stats(
+            cropped_data, edge="left", num_cols=mgc_cols
+        )
+        mgc_right_mean, mgc_right_var = compute_border_gradient_stats(
+            cropped_data, edge="right", num_cols=mgc_cols
+        )
+
+        processed_fragments.append({
+            'fragment': fragment,
+            'cropped_data': cropped_data,
+            'left_chain': left_chain,
+            'right_chain': right_chain,
+            'pred_left_chain': pred_left_chain,
+            'pred_right_chain': pred_right_chain,
+            'left_chain_blurred': left_chain_blurred,
+            'right_chain_blurred': right_chain_blurred,
+            'pred_left_chain_blurred': pred_left_chain_blurred,
+            'pred_right_chain_blurred': pred_right_chain_blurred,
+            'mgc_left_mean': mgc_left_mean,
+            'mgc_left_var': mgc_left_var,
+            'mgc_right_mean': mgc_right_mean,
+            'mgc_right_var': mgc_right_var,
+        })
+
+    return processed_fragments
 
 # =================
 # SCORING FUNCTIONS
@@ -404,84 +670,42 @@ def _merge_best_buddies(
 # PIECE-MATCHING ALGORITHMS
 # ====================================
 
-def reconstruct_append_from_left(
-        processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
-    ) -> tuple[np.ndarray, list[ImageFragment]]:
-    # find the true left edge (most blank lines on the left)    
-    best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "left")
-    assembled = [processed_fragments.pop(best_anchor_idx)]
 
-    # we maintain a growing list of assembled pieces, starting with the first one,
-    # and attach the best matching piece to its right side until all are used
-    
-    unmatched = processed_fragments
+def reconstruct_append_from_side(
+    processed_fragments: list[dict],
+    score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
+    side: str = "auto",
+) -> tuple[np.ndarray, list[ImageFragment]]:
+    """
+    Anchors from 'left', 'right', or 'auto' (picks the side with the strongest
+    anchor margin, breaking ties randomly) and greedily appends remaining pieces.
+    """
+    unmatched = list(processed_fragments)
+    chosen_side = choose_best_anchor_side(unmatched) if side == "auto" else side
+
+    assembled = extract_anchor_chain(unmatched, edge=chosen_side)
 
     while unmatched:
         best_match_score = float('inf')
-        best_match_idx = -1
-        
+        best_match_idx = 0
+
         for i, cand in enumerate(unmatched):
-            score = score_function(assembled[-1], cand)
-            
+            if chosen_side == "left":
+                score = score_function(assembled[-1], cand)
+            else:
+                score = score_function(cand, assembled[0])
+
             if score < best_match_score:
                 best_match_score = score
                 best_match_idx = i
-                
-        # remove the best candidate from unmatched and add it to our assembled list
-        best_candidate = unmatched.pop(best_match_idx)
-        
-        assembled.append(best_candidate)
 
-    # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
-    # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
-    images_to_combine = []
-    for block in assembled:
-        if 'strips' in block:
-            images_to_combine.extend(block['strips'])
+        best_candidate = unmatched.pop(best_match_idx)
+        if chosen_side == "left":
+            assembled.append(best_candidate)
         else:
-            images_to_combine.append(block['cropped_data'])
+            assembled.insert(0, best_candidate)
 
-    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
-
-    return reconstructed_image, reconstructed_fragments
-
-
-def reconstruct_append_from_right(
-        processed_fragments: list[dict],
-        score_function: Callable[[dict, dict], float] = score_compare_edge_pixels
-    ) -> tuple[np.ndarray, list[ImageFragment]]:
-    # find the true right edge (most blank lines on the right)
-    best_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge = "right")
-    assembled = [processed_fragments.pop(best_anchor_idx)]
-
-    # we maintain a growing list of assembled pieces, starting with the first one,
-    # and attach the best matching piece to its right side until all are used
-    
-    unmatched = processed_fragments
-
-    while unmatched:
-        best_match_score = float('inf')
-        best_match_idx = -1
-        
-        for i, cand in enumerate(unmatched):
-            score = score_function(cand, assembled[0])
-            
-            if score < best_match_score:
-                best_match_score = score
-                best_match_idx = i
-                
-        # remove the best candidate from unmatched and add it to our assembled list
-        best_candidate = unmatched.pop(best_match_idx)
-        
-        assembled.insert(0, best_candidate)
-
-    # 4. visually combine those into a full picture and return it (OpenCV BGRA format)
-    # since they are vertical strips of equal height, we can horizontally stack the cropped data arrays
-    images_to_combine = [item['cropped_data'] for item in assembled]
-    reconstructed_image, reconstructed_fragments = combine_horizontal_strips(images_to_combine)
-    
-    return reconstructed_image, reconstructed_fragments
+    return combine_horizontal_strips(_unpack_strips(assembled))
 
 
 def reconstruct_append_from_both_sides(
@@ -490,18 +714,16 @@ def reconstruct_append_from_both_sides(
     blank_edge_protection: bool = False,
     variance_threshold: float = 10.0,
 ) -> tuple[np.ndarray, list[ImageFragment]]:
-    best_left_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="left")
-    assembled_left = [processed_fragments.pop(best_left_anchor_idx)]
+    unmatched = list(processed_fragments)
+    assembled_left, assembled_right = extract_both_side_anchors(unmatched)
 
-    best_right_anchor_idx, _ = find_best_anchor_idx(processed_fragments, edge="right")
-    assembled_right = [processed_fragments.pop(best_right_anchor_idx)]
-
-    unmatched = processed_fragments
+    if not assembled_right:
+        return combine_horizontal_strips(_unpack_strips(assembled_left))
 
     while unmatched:
         best_key = (True, float('inf'))
-        best_match_idx = -1
-        attach_to_left = False
+        best_match_idx = 0
+        attach_to_left = True
 
         left_frontier_blank = (
             blank_edge_protection
@@ -526,11 +748,9 @@ def reconstruct_append_from_both_sides(
             key_right = (right_blank, score_function(cand, assembled_right[0]))
 
             if key_left < key_right:
-                curr_key = key_left
-                curr_attach_left = True
+                curr_key, curr_attach_left = key_left, True
             else:
-                curr_key = key_right
-                curr_attach_left = False
+                curr_key, curr_attach_left = key_right, False
 
             if curr_key < best_key:
                 best_key = curr_key
@@ -543,9 +763,7 @@ def reconstruct_append_from_both_sides(
         else:
             assembled_right.insert(0, best_candidate)
 
-    assembled = assembled_left + assembled_right
-    images_to_combine = [item['cropped_data'] for item in assembled]
-    return combine_horizontal_strips(images_to_combine)
+    return combine_horizontal_strips(_unpack_strips(assembled_left + assembled_right))
 
 
 def reconstruct_best_matches_recursively(
@@ -589,7 +807,10 @@ def reconstruct_best_matches_recursively(
     if len(remaining_blocks) == 1:
         return combine_horizontal_strips(remaining_blocks[0]['strips'])
     else:
-        return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
+        # return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
+        return reconstruct_append_from_side(
+            remaining_blocks, score_function=score_function, side="auto"
+        )
 
 
 def reconstruct_atsp_ortools(
@@ -655,11 +876,20 @@ def reconstruct_atsp_ortools(
                     cost_matrix[i, j] += blank_penalty
 
     if use_anchor:
-        left_anchor_idx, _ = find_best_anchor_idx(active_fragments, edge="left")
+        # left_anchor_idx, _ = find_best_anchor_idx(active_fragments, edge="left")
+        # big_cost = max(1, int(cost_matrix.max())) * n + 1
+        # for j in range(n):
+        #     if j != left_anchor_idx:
+        #         cost_matrix[dummy_idx, j] = big_cost
+        anchor_side = choose_best_anchor_side(active_fragments)
+        anchor_idx, _, _, _ = find_best_anchor_idx(active_fragments, edge=anchor_side)
         big_cost = max(1, int(cost_matrix.max())) * n + 1
-        for j in range(n):
-            if j != left_anchor_idx:
-                cost_matrix[dummy_idx, j] = big_cost
+        for idx in range(n):
+            if idx != anchor_idx:
+                if anchor_side == "left":
+                    cost_matrix[dummy_idx, idx] = big_cost
+                else:
+                    cost_matrix[idx, dummy_idx] = big_cost
 
     # Set up OR-Tools routing model (1 vehicle starting/ending at dummy_idx)
     manager = pywrapcp.RoutingIndexManager(num_nodes, 1, dummy_idx)
@@ -720,94 +950,6 @@ def reconstruct_atsp_ortools(
 # ====================================
 
 
-def process_fragments(
-    fragments_list: list[ImageFragment],
-    mgc_cols: int = 5,
-) -> list[dict]:
-    """
-    Pre-processes unrotated vertical strip fragments by cropping transparent
-    padding and extracting edge brightness chains, gradient extrapolations,
-    and MGC statistics.
-    """
-    if not fragments_list:
-        return []
-
-    def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
-        return cv2.cvtColor(
-            col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
-        ).flatten().astype(np.float32)
-
-    processed_fragments = []
-    for fragment in fragments_list:
-        data = fragment.data
-        blurred_data = blur_fragment_preserve_alpha(
-            fragment.data.copy(), ksize=(11, 11), sigma_x=50
-        )
-
-        # Extract the alpha channel to find the visible bounds
-        alpha = data[:, :, 3]
-        valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
-        if len(valid_cols) == 0:
-            continue  # Skip entirely transparent fragments
-
-        left_col_idx = valid_cols[0]
-        right_col_idx = valid_cols[-1]
-
-        # Crop the fragment data to remove transparent side padding
-        cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
-        cropped_blurred_data = blurred_data[:, left_col_idx:right_col_idx + 1, :]
-
-        # Extract left and right edge pixels (ignoring alpha for matching)
-        left_edge_bgr = cropped_data[:, 0, :3]
-        right_edge_bgr = cropped_data[:, -1, :3]
-        left_inner_bgr = cropped_data[:, 1, :3] if cropped_data.shape[1] > 1 else left_edge_bgr
-        right_inner_bgr = cropped_data[:, -2, :3] if cropped_data.shape[1] > 1 else right_edge_bgr
-
-        left_edge_blurred_bgr = cropped_blurred_data[:, 0, :3]
-        right_edge_blurred_bgr = cropped_blurred_data[:, -1, :3]
-        left_inner_blurred_bgr = cropped_blurred_data[:, 1, :3] if cropped_blurred_data.shape[1] > 1 else left_edge_blurred_bgr
-        right_inner_blurred_bgr = cropped_blurred_data[:, -2, :3] if cropped_blurred_data.shape[1] > 1 else right_edge_blurred_bgr
-
-        # Convert edges to 1D grayscale brightness chains
-        left_chain = to_gray_chain(left_edge_bgr)
-        right_chain = to_gray_chain(right_edge_bgr)
-        left_chain_blurred = to_gray_chain(left_edge_blurred_bgr)
-        right_chain_blurred = to_gray_chain(right_edge_blurred_bgr)
-
-        # Linear gradient extrapolation: 2 * edge - inner_neighbor
-        pred_left_chain = 2.0 * left_chain - to_gray_chain(left_inner_bgr)
-        pred_right_chain = 2.0 * right_chain - to_gray_chain(right_inner_bgr)
-        pred_left_chain_blurred = 2.0 * left_chain_blurred - to_gray_chain(left_inner_blurred_bgr)
-        pred_right_chain_blurred = 2.0 * right_chain_blurred - to_gray_chain(right_inner_blurred_bgr)
-
-        # MGC stats
-        mgc_left_mean, mgc_left_var = compute_border_gradient_stats(
-            cropped_data, edge="left", num_cols=mgc_cols
-        )
-        mgc_right_mean, mgc_right_var = compute_border_gradient_stats(
-            cropped_data, edge="right", num_cols=mgc_cols
-        )
-
-        processed_fragments.append({
-            'fragment': fragment,
-            'cropped_data': cropped_data,
-            'left_chain': left_chain,
-            'right_chain': right_chain,
-            'pred_left_chain': pred_left_chain,
-            'pred_right_chain': pred_right_chain,
-            'left_chain_blurred': left_chain_blurred,
-            'right_chain_blurred': right_chain_blurred,
-            'pred_left_chain_blurred': pred_left_chain_blurred,
-            'pred_right_chain_blurred': pred_right_chain_blurred,
-            'mgc_left_mean': mgc_left_mean,
-            'mgc_left_var': mgc_left_var,
-            'mgc_right_mean': mgc_right_mean,
-            'mgc_right_var': mgc_right_var,
-        })
-
-    return processed_fragments
-
-
 def run_pairwise(
     fragments: list[ImageFragment],
     matching_algorithm: str = "greedy recursive",
@@ -846,10 +988,10 @@ def run_pairwise(
             )
         case "append to anchor":
             match anchor:
-                case "left":
-                    reconstruction_function = reconstruct_append_from_left
-                case "right":
-                    reconstruction_function = reconstruct_append_from_right
+                case "single_side":
+                    reconstruction_function = partial(
+                        reconstruct_append_from_side, side=anchor
+                    )
                 case "both":
                     reconstruction_function = partial(
                         reconstruct_append_from_both_sides,
@@ -857,8 +999,10 @@ def run_pairwise(
                         variance_threshold=variance_threshold,
                     )
                 case _:
-                    print(f"Unknown anchor '{anchor}'. Defaulting to left.")
-                    reconstruction_function = reconstruct_append_from_left
+                    print(f"Unknown anchor '{anchor}'. Defaulting to single side.")
+                    reconstruction_function = partial(
+                        reconstruct_append_from_side, side="single_side"
+                    )
         case _:
             print(f"Unknown matching algorithm '{matching_algorithm}'. Defaulting to greedy recursive.")
             reconstruction_function = partial(
