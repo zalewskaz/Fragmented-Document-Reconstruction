@@ -562,40 +562,45 @@ def reconstruct_atsp_ortools(
     
     return reconstructed_image, reconstructed_fragments
 
-def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach = "ortools", score = "blur", **kwargs):
-    # dont handle empty fragment list
-    if not fragments_list:
-        return None
 
-    blur_weight = kwargs.get('blur_weight', 0.5)
-    norm = kwargs.get('norm', 'L1')
-    mgc_cols = kwargs.get('mgc_cols', 5)
-    
-    # 1. extract edge data for each fragment
-    # for each fragment we extract (for each of 2 side borders) a chain of pixel brightnesses
-    # save those into a list: fragment (object), left pixel chain, right pixel chain
+def process_fragments(
+    fragments_list: list[ImageFragment],
+    mgc_cols: int = 5,
+) -> list[dict]:
+    """
+    Pre-processes unrotated vertical strip fragments by cropping transparent
+    padding and extracting edge brightness chains, gradient extrapolations,
+    and MGC statistics.
+    """
+    if not fragments_list:
+        return []
+
+    def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
+        return cv2.cvtColor(
+            col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
+        ).flatten().astype(np.float32)
 
     processed_fragments = []
     for fragment in fragments_list:
         data = fragment.data
-        blurred_data = blur_fragment_preserve_alpha(fragment.data.copy(), ksize=(11, 11), sigma_x=50)
-        
-        # extract the alpha channel to find the visible bounds
+        blurred_data = blur_fragment_preserve_alpha(
+            fragment.data.copy(), ksize=(11, 11), sigma_x=50
+        )
+
+        # Extract the alpha channel to find the visible bounds
         alpha = data[:, :, 3]
-        
-        # find indices of columns that have at least one visible (non-transparent) pixel
         valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
         if len(valid_cols) == 0:
-            continue  # skip entirely transparent fragments
-            
+            continue  # Skip entirely transparent fragments
+
         left_col_idx = valid_cols[0]
         right_col_idx = valid_cols[-1]
-        
-        # crop the fragment data to remove transparent side padding
+
+        # Crop the fragment data to remove transparent side padding
         cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
         cropped_blurred_data = blurred_data[:, left_col_idx:right_col_idx + 1, :]
-        
-        # extract left and right edge pixels (ignoring the alpha channel for matching)
+
+        # Extract left and right edge pixels (ignoring alpha for matching)
         left_edge_bgr = cropped_data[:, 0, :3]
         right_edge_bgr = cropped_data[:, -1, :3]
         left_inner_bgr = cropped_data[:, 1, :3] if cropped_data.shape[1] > 1 else left_edge_bgr
@@ -603,26 +608,22 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
 
         left_edge_blurred_bgr = cropped_blurred_data[:, 0, :3]
         right_edge_blurred_bgr = cropped_blurred_data[:, -1, :3]
-        left_inner_blurred_bgr = cropped_blurred_data[:, 1, :3] if cropped_blurred_data.shape[1] > 1 else left_edge_bgr
-        right_inner_blurred_bgr = cropped_blurred_data[:, -2, :3] if cropped_blurred_data.shape[1] > 1 else right_edge_bgr
-        
-        # convert the edges to chains of pixel brightness (grayscale)
-        # reshape to (H, 1, 3) to use cv2.cvtColor, then flatten to a 1D float array
-        def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
-            return cv2.cvtColor(col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).flatten().astype(np.float32)
-        
+        left_inner_blurred_bgr = cropped_blurred_data[:, 1, :3] if cropped_blurred_data.shape[1] > 1 else left_edge_blurred_bgr
+        right_inner_blurred_bgr = cropped_blurred_data[:, -2, :3] if cropped_blurred_data.shape[1] > 1 else right_edge_blurred_bgr
+
+        # Convert edges to 1D grayscale brightness chains
         left_chain = to_gray_chain(left_edge_bgr)
         right_chain = to_gray_chain(right_edge_bgr)
         left_chain_blurred = to_gray_chain(left_edge_blurred_bgr)
         right_chain_blurred = to_gray_chain(right_edge_blurred_bgr)
 
-        # linear gradient extrapolation: 2 * edge - inner_neighbor
+        # Linear gradient extrapolation: 2 * edge - inner_neighbor
         pred_left_chain = 2.0 * left_chain - to_gray_chain(left_inner_bgr)
         pred_right_chain = 2.0 * right_chain - to_gray_chain(right_inner_bgr)
         pred_left_chain_blurred = 2.0 * left_chain_blurred - to_gray_chain(left_inner_blurred_bgr)
         pred_right_chain_blurred = 2.0 * right_chain_blurred - to_gray_chain(right_inner_blurred_bgr)
 
-        # mgc stats
+        # MGC stats
         mgc_left_mean, mgc_left_var = compute_border_gradient_stats(
             cropped_data, edge="left", num_cols=mgc_cols
         )
@@ -630,7 +631,6 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
             cropped_data, edge="right", num_cols=mgc_cols
         )
 
-        # combine them into a dictionary with the fragment and cropped data
         processed_fragments.append({
             'fragment': fragment,
             'cropped_data': cropped_data,
@@ -647,40 +647,9 @@ def reconstruct_unrotated_strips(fragments_list: list[ImageFragment], approach =
             'mgc_right_mean': mgc_right_mean,
             'mgc_right_var': mgc_right_var,
         })
-    
-    match approach:
-        case "ortools":
-            reconstruction_function = reconstruct_atsp_ortools
-        case "ortools_anchor":
-            reconstruction_function = partial(reconstruct_atsp_ortools, use_anchor=True)
-        case "greedy_recursive":
-            reconstruction_function = reconstruct_best_matches_recursively
-        case "append_left":
-            reconstruction_function = reconstruct_append_from_left
-        case "append_right":
-            reconstruction_function = reconstruct_append_from_right
-        case "append_both":
-            reconstruction_function = reconstruct_append_from_both_sides
-        case _:
-            print("Unknown approach. Defaulting to append from left.")
-            reconstruction_function = reconstruct_append_from_left
 
-    match score:
-        case "blur":
-            score_function = partial(score_compare_edge_pixels, blur_weight=blur_weight, norm=norm)
-        case "exact_match":
-            score_function = partial(score_compare_edge_pixels, blur_weight=0.0, norm=norm)
-        case "linear_gradient":
-            score_function = partial(score_linear_gradient_extrapolation, blur_weight=blur_weight, norm=norm)
-        case "mgc":
-            score_function = score_mahalanobis_gradient_compatibility
-        case _:
-            print("Unknown scoring function. Defaulting to exact match.")
-            score_function = partial(score_compare_edge_pixels, blur_weight=0.0, norm=norm)
+    return processed_fragments
 
-    reconstructed_image, reconstructed_fragments = reconstruction_function(processed_fragments, score_function=score_function)
-
-    return reconstructed_image, reconstructed_fragments
 
 def run_pairwise(
     fragments: list[ImageFragment],
@@ -690,37 +659,50 @@ def run_pairwise(
     anchor: str = "left",
     blur_fraction: float = 0.5,
     scoring_norm: str = "L1",
+    mgc_cols: int = 5,
 ):
+    processed_fragments = process_fragments(fragments, mgc_cols=mgc_cols)
+    if not processed_fragments:
+        return None
+
     match matching_algorithm:
         case "ortools":
-            approach = "ortools_anchor" if use_anchor else "ortools"
+            reconstruction_function = partial(reconstruct_atsp_ortools, use_anchor=use_anchor)
         case "greedy recursive":
-            approach = "greedy_recursive"
+            reconstruction_function = reconstruct_best_matches_recursively
         case "append to anchor":
-            approach = f"append_{anchor}"
+            match anchor:
+                case "left":
+                    reconstruction_function = reconstruct_append_from_left
+                case "right":
+                    reconstruction_function = reconstruct_append_from_right
+                case "both":
+                    reconstruction_function = reconstruct_append_from_both_sides
+                case _:
+                    print(f"Unknown anchor '{anchor}'. Defaulting to left.")
+                    reconstruction_function = reconstruct_append_from_left
         case _:
-            approach = "greedy_recursive"
+            print(f"Unknown matching algorithm '{matching_algorithm}'. Defaulting to greedy recursive.")
+            reconstruction_function = reconstruct_best_matches_recursively
 
     match scoring_function:
         case "compare edge pixels":
-            score = "blur"
+            score_function = partial(
+                score_compare_edge_pixels, blur_weight=blur_fraction, norm=scoring_norm
+            )
         case "linear gradient extrapolation":
-            score = "linear_gradient"
+            score_function = partial(
+                score_linear_gradient_extrapolation, blur_weight=blur_fraction, norm=scoring_norm
+            )
         case "mahalanobis gradient compatibility":
-            score = "mgc"
+            score_function = score_mahalanobis_gradient_compatibility
         case _:
-            score = "exact_match"
+            print(f"Unknown scoring function '{scoring_function}'. Defaulting to exact match.")
+            score_function = partial(
+                score_compare_edge_pixels, blur_weight=0.0, norm=scoring_norm
+            )
 
-    result = reconstruct_unrotated_strips(
-        fragments,
-        approach=approach,
-        score=score,
-        blur_weight=blur_fraction,
-        norm=scoring_norm,
+    reconstructed_image, reconstructed_fragments = reconstruction_function(
+        processed_fragments, score_function=score_function
     )
-
-    if result is None:
-        return None
-
-    reconstructed_image, reconstructed_fragments = result
     return reconstructed_image, reconstructed_fragments

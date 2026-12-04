@@ -433,7 +433,6 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     pad_last=True,
                 )
 
-                # Move blur fraction widgets down to row 3
                 self._blur_fraction_widgets = scoring_box.grid_slaves(row=1)
                 for widget in self._blur_fraction_widgets:
                     widget.grid(row=3)
