@@ -1,4 +1,4 @@
-from .pairwise_matching import reconstruct_unrotated_strips
+from .pairwise_matching import process_fragments
 from .evolutionary_cluster_ga import run_evolution_cluster
 from .pairwise_matching import run_pairwise
 from .emd_matching import run_emd

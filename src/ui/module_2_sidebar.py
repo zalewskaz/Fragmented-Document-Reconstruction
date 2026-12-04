@@ -373,38 +373,87 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     pad_last=False,
                 )
 
-                # Conditional controls (both occupy row 2, shown/hidden based on selection)
+                # Row 2: Conditional controls (shown/hidden based on algorithm)
                 self.use_anchor_var = ctk.BooleanVar(value=False)
                 self.use_anchor_checkbox = ctk.CTkCheckBox(
                     algo_box,
                     text="use anchor",
                     variable=self.use_anchor_var,
                 )
-                self.use_anchor_checkbox.grid(row=2, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w")
+                self.use_anchor_checkbox.grid(row=2, column=0, columnspan=2, padx=8, pady=(2, 6), sticky="w")
 
                 self._anchor_side_label = ctk.CTkLabel(
                     algo_box,
                     text="Anchor:",
                 )
-                self._anchor_side_label.grid(row=2, column=0, padx=(8, 8), pady=(2, 10), sticky="w")
+                self._anchor_side_label.grid(row=2, column=0, padx=(8, 8), pady=(2, 6), sticky="w")
+
+                # Row 3: Blank-edge protection checkbox
+                self.blank_edge_protection_var = ctk.BooleanVar(value=True)
+                self.blank_edge_protection_checkbox = ctk.CTkCheckBox(
+                    algo_box,
+                    text="blank edge protection",
+                    variable=self.blank_edge_protection_var,
+                )
+                self.blank_edge_protection_checkbox.grid(
+                    row=3, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w"
+                )
+
+                # Row 4: Ratio normalization checkbox
+                self.ratio_normalization_var = ctk.BooleanVar(value=False)
+                self.ratio_normalization_checkbox = ctk.CTkCheckBox(
+                    algo_box,
+                    text="ratio normalization",
+                    variable=self.ratio_normalization_var,
+                )
+                self.ratio_normalization_checkbox.grid(
+                    row=4, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w"
+                )
+
+                # Row 5: Best buddies checkbox
+                self.use_best_buddies_var = ctk.BooleanVar(value=False)
+                self.use_best_buddies_checkbox = ctk.CTkCheckBox(
+                    algo_box,
+                    text="best buddies",
+                    variable=self.use_best_buddies_var,
+                )
+                self.use_best_buddies_checkbox.grid(
+                    row=5, column=0, columnspan=2, padx=8, pady=(2, 10), sticky="w"
+                )
+
+                def _update_algo_controls(_=None):
+                    algo = self.matching_algo_dropdown.get()
+                    anchor_side = self.anchor_side_dropdown.get()
+
+                    self.use_anchor_checkbox.grid_remove()
+                    self._anchor_side_label.grid_remove()
+                    self.anchor_side_dropdown.grid_remove()
+                    self.blank_edge_protection_checkbox.grid_remove()
+                    self.ratio_normalization_checkbox.grid_remove()
+                    self.use_best_buddies_checkbox.grid_remove()
+
+                    if algo == "ortools":
+                        self.use_anchor_checkbox.grid()
+                        self.blank_edge_protection_checkbox.grid()
+                        self.ratio_normalization_checkbox.grid()
+                        self.use_best_buddies_checkbox.grid()
+                    elif algo == "greedy recursive":
+                        self.blank_edge_protection_checkbox.grid()
+                        self.ratio_normalization_checkbox.grid()
+                        self.use_best_buddies_checkbox.grid()
+                    elif algo == "append to anchor":
+                        self._anchor_side_label.grid()
+                        self.anchor_side_dropdown.grid()
+                        if anchor_side == "both":
+                            self.blank_edge_protection_checkbox.grid()
 
                 self.anchor_side_dropdown = ctk.CTkOptionMenu(
                     algo_box,
                     values=["left", "right", "both"],
+                    command=_update_algo_controls,
                 )
-                self.anchor_side_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 10), sticky="ew")
+                self.anchor_side_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
                 self.anchor_side_dropdown.set("left")
-
-                def _on_matching_algo_change(choice: str):
-                    self.use_anchor_checkbox.grid_remove()
-                    self._anchor_side_label.grid_remove()
-                    self.anchor_side_dropdown.grid_remove()
-
-                    if choice == "ortools":
-                        self.use_anchor_checkbox.grid()
-                    elif choice == "append to anchor":
-                        self._anchor_side_label.grid()
-                        self.anchor_side_dropdown.grid()
 
                 ctk.CTkLabel(
                     algo_box,
@@ -414,11 +463,11 @@ class SidebarFrameModule2(ctk.CTkFrame):
                 self.matching_algo_dropdown = ctk.CTkOptionMenu(
                     algo_box,
                     values=["ortools", "greedy recursive", "append to anchor"],
-                    command=_on_matching_algo_change,
+                    command=_update_algo_controls,
                 )
                 self.matching_algo_dropdown.grid(row=1, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
                 self.matching_algo_dropdown.set("greedy recursive")
-                _on_matching_algo_change("greedy recursive")
+                _update_algo_controls()
                 row += 1
 
                 # --- Frame 2: Match scoring options ---
@@ -430,34 +479,56 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     row,
                     "Match scoring options:",
                     scoring_specs,
-                    pad_last=False,
+                    pad_last=True,
                 )
 
                 self._blur_fraction_widgets = scoring_box.grid_slaves(row=1)
                 for widget in self._blur_fraction_widgets:
-                    widget.grid(row=2)
-
-                def _on_scoring_function_change(choice: str):
-                    if choice == "compare edge pixels":
-                        for widget in self._blur_fraction_widgets:
-                            widget.grid()
-                    else:
-                        for widget in self._blur_fraction_widgets:
-                            widget.grid_remove()
+                    widget.grid(row=3)
 
                 ctk.CTkLabel(
                     scoring_box,
                     text="Scoring function:",
                 ).grid(row=1, column=0, padx=(8, 8), pady=(2, 6), sticky="w")
 
+                self._scoring_norm_label = ctk.CTkLabel(
+                    scoring_box,
+                    text="Norm:",
+                )
+                self._scoring_norm_label.grid(row=2, column=0, padx=(8, 8), pady=(2, 6), sticky="w")
+
+                self.scoring_norm_dropdown = ctk.CTkOptionMenu(
+                    scoring_box,
+                    values=["L1", "L2"],
+                )
+                self.scoring_norm_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
+                self.scoring_norm_dropdown.set("L1")
+
+                self._norm_widgets = [self._scoring_norm_label, self.scoring_norm_dropdown]
+
+                def _on_scoring_function_change(choice: str):
+                    uses_blur_and_norm = choice in (
+                        "compare edge pixels",
+                        "linear gradient extrapolation",
+                    )
+                    for widget in self._blur_fraction_widgets + self._norm_widgets:
+                        if uses_blur_and_norm:
+                            widget.grid()
+                        else:
+                            widget.grid_remove()
+
                 self.scoring_function_dropdown = ctk.CTkOptionMenu(
                     scoring_box,
-                    values=["compare edge pixels", "mahalanobis gradient compatibility"],
+                    values=[
+                        "compare edge pixels",
+                        "linear gradient extrapolation",
+                        "mahalanobis gradient compatibility",
+                    ],
                     command=_on_scoring_function_change,
                 )
                 self.scoring_function_dropdown.grid(row=1, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
-                self.scoring_function_dropdown.set("compare edge pixels")
-                row += 1
+                self.scoring_function_dropdown.set("mahalanobis gradient compatibility")
+                _on_scoring_function_change("mahalanobis gradient compatibility")
 
 
             case ReconstructingMethod.RECTANGLES:
@@ -595,10 +666,21 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
                 if matching_algo == "ortools":
                     params["use_anchor"] = bool(self.use_anchor_var.get())
+                    params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
+                    params["ratio_normalization"] = bool(self.ratio_normalization_var.get())
+                    params["use_best_buddies"] = bool(self.use_best_buddies_var.get())
+                elif matching_algo == "greedy recursive":
+                    params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
+                    params["ratio_normalization"] = bool(self.ratio_normalization_var.get())
+                    params["use_best_buddies"] = bool(self.use_best_buddies_var.get())
                 elif matching_algo == "append to anchor":
-                    params["anchor"] = self.anchor_side_dropdown.get()
+                    anchor_side = self.anchor_side_dropdown.get()
+                    params["anchor"] = anchor_side
+                    if anchor_side == "both":
+                        params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
 
-                if scoring_function == "compare edge pixels":
+                if scoring_function in ("compare edge pixels", "linear gradient extrapolation"):
+                    params["scoring_norm"] = self.scoring_norm_dropdown.get()
                     params["blur_fraction"] = get_val(self.blur_fraction_entry, float, 0.5)
 
             case ReconstructingMethod.RECTANGLES.value:

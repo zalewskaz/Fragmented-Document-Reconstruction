@@ -2,7 +2,7 @@ from models import ImageFragment, EdgePixelAttributionOption, RotationOption
 import numpy as np
 import cv2
 import random
-from src.processing import background_arrange, fragment_rotation
+from processing import background_arrange, fragment_rotation
 
 class ProcessingStopped(Exception):
     """Raised in the worker thread when the user pressed Stop and there's no partial result worth keeping."""
