@@ -19,6 +19,8 @@ def count_blank_columns(
     Counts contiguous blank columns starting from the chosen edge.
     Returns (blank_count, is_fully_blank).
     """
+    if cropped_data.shape[1] == 0: 
+        return 0, True
     gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
     if w == 0:
@@ -116,7 +118,7 @@ def choose_best_anchor_side(
 ) -> str:
     """
     Chooses 'left' or 'right' based on which side has the strongest anchor.
-    Breaks exact ties randomly.
+    Chooses left in case of ties. 
     """
     _, left_score, _, left_good = find_best_anchor_idx(
         processed_fragments, edge="left", min_blank_cols=min_blank_cols
@@ -955,7 +957,7 @@ def run_pairwise(
     matching_algorithm: str = "greedy recursive",
     scoring_function: str = "compare edge pixels",
     use_anchor: bool = False,
-    anchor: str = "left",
+    anchor: str = "auto",
     blur_fraction: float = 0.5,
     scoring_norm: str = "L1",
     mgc_cols: int = 5,
@@ -990,7 +992,7 @@ def run_pairwise(
             match anchor:
                 case "single_side":
                     reconstruction_function = partial(
-                        reconstruct_append_from_side, side=anchor
+                        reconstruct_append_from_side, side="auto"
                     )
                 case "both":
                     reconstruction_function = partial(
@@ -1001,7 +1003,7 @@ def run_pairwise(
                 case _:
                     print(f"Unknown anchor '{anchor}'. Defaulting to single side.")
                     reconstruction_function = partial(
-                        reconstruct_append_from_side, side="single_side"
+                        reconstruct_append_from_side, side="auto"
                     )
         case _:
             print(f"Unknown matching algorithm '{matching_algorithm}'. Defaulting to greedy recursive.")
