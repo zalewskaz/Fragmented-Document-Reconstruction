@@ -30,8 +30,8 @@ if __name__ == "__main__":
     extracted_fragments = extract_fragments(image_matrix, extraction_mask)
 
     algorithm_configs = [
-        ("ortools", False, "left"),
-        ("ortools", True, "left"),
+        ("atsp", False, "left"),
+        ("atsp", True, "left"),
         ("greedy recursive", False, "left"),
         ("append to anchor", False, "left"),
         ("append to anchor", False, "right"),

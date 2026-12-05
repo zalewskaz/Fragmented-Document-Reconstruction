@@ -432,7 +432,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     self.ratio_normalization_checkbox.grid_remove()
                     self.use_best_buddies_checkbox.grid_remove()
 
-                    if algo == "ortools":
+                    if algo == "atsp":
                         self.use_anchor_checkbox.grid()
                         self.blank_edge_protection_checkbox.grid()
                         self.ratio_normalization_checkbox.grid()
@@ -449,11 +449,11 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
                 self.anchor_side_dropdown = ctk.CTkOptionMenu(
                     algo_box,
-                    values=["left", "right", "both"],
+                    values=["single_side", "both"],
                     command=_update_algo_controls,
                 )
                 self.anchor_side_dropdown.grid(row=2, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
-                self.anchor_side_dropdown.set("left")
+                self.anchor_side_dropdown.set("both")
 
                 ctk.CTkLabel(
                     algo_box,
@@ -462,7 +462,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
                 self.matching_algo_dropdown = ctk.CTkOptionMenu(
                     algo_box,
-                    values=["ortools", "greedy recursive", "append to anchor"],
+                    values=["atsp", "greedy recursive", "append to anchor"],
                     command=_update_algo_controls,
                 )
                 self.matching_algo_dropdown.grid(row=1, column=1, padx=(0, 8), pady=(2, 6), sticky="ew")
@@ -664,7 +664,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
                     "scoring_function": scoring_function,
                 }
 
-                if matching_algo == "ortools":
+                if matching_algo == "atsp":
                     params["use_anchor"] = bool(self.use_anchor_var.get())
                     params["blank_edge_protection"] = bool(self.blank_edge_protection_var.get())
                     params["ratio_normalization"] = bool(self.ratio_normalization_var.get())
