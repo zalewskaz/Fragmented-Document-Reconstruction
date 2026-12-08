@@ -214,6 +214,15 @@ class SidebarFrameModule2(ctk.CTkFrame):
         self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
 
         match reconstruction_mode:
+            case ReconstructingMethod.AUTO:
+                ctk.CTkLabel(
+                    self.dynamic_params_frame,
+                    text="Parameters are selected automatically based on fragment shapes.",
+                    text_color="gray70",
+                    wraplength=260,
+                    justify="left",
+                ).grid(row=0, column=0, columnspan=2, padx=4, pady=(4, 8), sticky="w")
+
             case ReconstructingMethod.EVOLUTION:
                 def set_spinbox_state(spinbox, state):
                     for child in spinbox.winfo_children():

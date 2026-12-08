@@ -15,7 +15,7 @@ import processing.fragment_rotation as fragment_rotation
 import processing.fragment_straightening as fragment_straightening
 from models import SplittingMethod, ProjectSession, ImageFragment, RotationOption
 from models.parameters_enums import EdgePixelAttributionOption, ReconstructingMethod
-from reconstruction_algorithms import run_emd, run_evolution_cluster, run_rectangles, run_pairwise
+from reconstruction_algorithms import run_emd, run_evolution_cluster, run_rectangles, run_pairwise, choose_reconstruction_method
 from reconstruction_algorithms.nn_models import default_device, load_edge_model
 from ui.module_2_sidebar import SidebarFrameModule2
 from utils.io import get_valid_paths, read_image, save_image_as_png, InvalidImageInputError
@@ -637,13 +637,20 @@ class MainWindow(ctk.CTk):
         stop_callback = self.stop_event.is_set
 
         def work():
-            match method:
+            active_method = method
+            active_params = params
+
+            if active_method == ReconstructingMethod.AUTO:
+                active_method = choose_reconstruction_method(fragments)
+                active_params = {}
+
+            match active_method:
                 case ReconstructingMethod.EMD:
-                    image, fragments_in_reconstructed = run_emd(fragments, **params)
+                    image, fragments_in_reconstructed = run_emd(fragments, **active_params)
                 case ReconstructingMethod.EVOLUTION:
-                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, **params)
+                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, **active_params)
                 case ReconstructingMethod.PAIRWISE:
-                    image, fragments_in_reconstructed = run_pairwise(fragments, **params)
+                    image, fragments_in_reconstructed = run_pairwise(fragments, **active_params)
                 case ReconstructingMethod.RECTANGLES:
                     device = default_device()
                     if self.edge_model is None:
@@ -651,7 +658,7 @@ class MainWindow(ctk.CTk):
                             raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
                         self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
                     image, fragments_in_reconstructed = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
-                                           stop_callback=stop_callback, **params)
+                                           stop_callback=stop_callback, **active_params)
                 case _:
                     image, fragments_in_reconstructed = ProjectSession.pieces_on_background, ProjectSession.extracted_fragments
             raise_if_stopped(stop_callback)
