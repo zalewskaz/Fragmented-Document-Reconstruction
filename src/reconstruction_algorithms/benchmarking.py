@@ -46,145 +46,25 @@ ContactPair = tuple[tuple[int, int], tuple[int, int]]
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
 
-def _extract_rect_contour_with_sides(
-    frag: ImageFragment,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Zwraca punkty konturu (N, 2) oraz przypisane im numery boków (0..3)
-    wyznaczone na podstawie 4 narożników minimalnego prostokąta otaczającego.
-    """
-    mask = (frag.data[:, :, 3] > 127).astype(np.uint8)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.int32)
+SIDE_TOP = 0
+SIDE_RIGHT = 1
+SIDE_BOTTOM = 2
+SIDE_LEFT = 3
+_SIDE_NAMES = {
+    SIDE_TOP: "top",
+    SIDE_RIGHT: "right",
+    SIDE_BOTTOM: "bottom",
+    SIDE_LEFT: "left",
+}
 
-    contour = max(contours, key=cv2.contourArea)
-    pts = contour[:, 0, :].astype(np.float64)
-    n_pts = len(pts)
-    if n_pts == 0:
-        return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.int32)
-
-    rect = cv2.minAreaRect(contour)
-    corners = cv2.boxPoints(rect).astype(np.float64)  # (4, 2)
-
-    tree = cKDTree(pts)
-    _, vertex_indices = tree.query(corners)
-    sorted_v_idx = np.sort(vertex_indices)
-
-    side_ids = np.zeros(n_pts, dtype=np.int32)
-    for side_idx in range(4):
-        start = sorted_v_idx[side_idx]
-        end = sorted_v_idx[(side_idx + 1) % 4]
-        if start <= end:
-            side_ids[start:end] = side_idx
-        else:
-            side_ids[start:] = side_idx
-            side_ids[:end] = side_idx
-
-    return pts, side_ids
-
-
-def _image_patch_mae_at_angle(
-    orig_frag: ImageFragment,
-    orig_center: np.ndarray,
-    rec_frag: ImageFragment,
-    rec_center: np.ndarray,
-    deg: float,
-) -> float:
-    """
-    Obraca obraz fragmentu `rec_frag` o `deg` stopni (CCW) wokół środka jego maski,
-    nakłada na środek `orig_frag` i liczy średni błąd bezwzględny pikseli BGR.
-    """
-    orig_h, orig_w = orig_frag.data.shape[:2]
-    cx_rec, cy_rec = float(rec_center[0]), float(rec_center[1])
-    cx_orig, cy_orig = float(orig_center[0]), float(orig_center[1])
-
-    M = cv2.getRotationMatrix2D((cx_rec, cy_rec), deg, 1.0)
-    M[0, 2] += cx_orig - cx_rec
-    M[1, 2] += cy_orig - cy_rec
-
-    warped = cv2.warpAffine(
-        rec_frag.data,
-        M,
-        (orig_w, orig_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
-    )
-
-    valid = (orig_frag.data[:, :, 3] > 127) & (warped[:, :, 3] > 127)
-    if np.count_nonzero(valid) == 0:
-        return float("inf")
-
-    orig_bgr = orig_frag.data[:, :, :3][valid].astype(np.float32)
-    rec_bgr = warped[:, :, :3][valid].astype(np.float32)
-    return float(np.mean(np.abs(orig_bgr - rec_bgr)))
-
-
-def _transfer_side_ids_to_reconstructed(
-    orig_frag: ImageFragment,
-    orig_pts: np.ndarray,
-    orig_side_ids: np.ndarray,
-    rec_frag: ImageFragment,
-    rec_pts: np.ndarray,
-) -> np.ndarray:
-    if len(orig_pts) == 0 or len(rec_pts) == 0:
-        return np.empty((len(rec_pts),), dtype=np.int32)
-
-    orig_center = np.mean(orig_pts, axis=0)
-    rec_center = np.mean(rec_pts, axis=0)
-
-    orig_centered = orig_pts - orig_center
-    rec_centered = rec_pts - rec_center
-    orig_tree = cKDTree(orig_centered)
-
-    def _eval_contour_angle(deg: float) -> tuple[float, np.ndarray]:
-        rad = math.radians(deg)
-        c, s = math.cos(rad), math.sin(rad)
-        rot = np.column_stack((
-            c * rec_centered[:, 0] + s * rec_centered[:, 1],
-            -s * rec_centered[:, 0] + c * rec_centered[:, 1],
-        ))
-        dists, indices = orig_tree.query(rot)
-        return float(np.mean(dists)), indices
-
-    best_contour_deg = 0.0
-    min_contour_dist = float("inf")
-    for deg in range(0, 360, 3):
-        dist, _ = _eval_contour_angle(float(deg))
-        if dist < min_contour_dist:
-            min_contour_dist, best_contour_deg = dist, float(deg)
-
-    for step in range(-6, 7):
-        deg = (best_contour_deg + 0.5 * step) % 360.0
-        dist, _ = _eval_contour_angle(deg)
-        if dist < min_contour_dist:
-            min_contour_dist, best_contour_deg = dist, deg
-
-    best_pixel_mae = float("inf")
-    best_indices = np.zeros(len(rec_pts), dtype=np.int64)
-
-    for k in range(4):
-        cand_deg = (best_contour_deg + k * 90.0) % 360.0
-        c_dist, indices = _eval_contour_angle(cand_deg)
-
-        if c_dist > min_contour_dist * 1.35 + 1.5:
-            continue
-
-        pixel_mae = _image_patch_mae_at_angle(
-            orig_frag, orig_center, rec_frag, rec_center, cand_deg
-        )
-        if pixel_mae < best_pixel_mae:
-            best_pixel_mae = pixel_mae
-            best_indices = indices
-
-    return orig_side_ids[best_indices]
 
 def _local_points_to_canvas(frag: ImageFragment, local_xy: np.ndarray) -> np.ndarray:
+    """Transforms local `frag.data` coordinates into global canvas coordinates."""
     if len(local_xy) == 0:
         return local_xy
     h, w = frag.data.shape[:2]
-    cx, cy = _fragment_center(frag)
+    cx = frag.original_x + 0.5 * w
+    cy = frag.original_y + 0.5 * h
     dx = local_xy[:, 0] - 0.5 * w
     dy = local_xy[:, 1] - 0.5 * h
 
@@ -196,77 +76,404 @@ def _local_points_to_canvas(frag: ImageFragment, local_xy: np.ndarray) -> np.nda
     return np.column_stack((canvas_x, canvas_y))
 
 
-def _detect_contacts_on_canvas(
-    fragments: list[ImageFragment],
-    canvas_contours: list[np.ndarray],
-    side_id_lists: list[np.ndarray],
-    contact_tol_px: float = 6.0,
-    min_contact_px: int = 8,
-) -> set[ContactPair]:
-    n = len(fragments)
-    bboxes: list[tuple[float, float, float, float] | None] = []
-    trees: list[cKDTree | None] = []
+def _straighten_fragment_patch(
+    frag: ImageFragment,
+) -> tuple[np.ndarray, tuple[float, float, float, float], float, float]:
+    """
+    Rotates `frag.data` into an upright orientation, composites opaque pixels onto white,
+    and returns:
+      `(tight_upright_bgr_patch, (wx0, wy0, wx1, wy1), warped_canvas_w, warped_canvas_h)`
+    where `(wx0, wy0, wx1, wy1)` is the tight bounding box of opaque pixels inside
+    the `(warped_canvas_w, warped_canvas_h)` rotated frame.
+    """
+    h, w = frag.data.shape[:2]
+    alpha = frag.data[:, :, 3]
+    rgb = frag.data[:, :, :3]
+    composited = np.where(alpha[:, :, None] > 127, rgb, 255).astype(np.uint8)
 
-    for pts in canvas_contours:
-        if len(pts) == 0:
-            bboxes.append(None)
-            trees.append(None)
+    snapped_deg = int(round(frag.rotation / 90.0) * 90) % 360
+    if abs((frag.rotation - snapped_deg + 180.0) % 360.0 - 180.0) < 0.5:
+        if snapped_deg == 90:
+            rot_bgr = cv2.rotate(composited, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            rot_alpha = cv2.rotate(alpha, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        elif snapped_deg == 180:
+            rot_bgr = cv2.rotate(composited, cv2.ROTATE_180)
+            rot_alpha = cv2.rotate(alpha, cv2.ROTATE_180)
+        elif snapped_deg == 270:
+            rot_bgr = cv2.rotate(composited, cv2.ROTATE_90_CLOCKWISE)
+            rot_alpha = cv2.rotate(alpha, cv2.ROTATE_90_CLOCKWISE)
         else:
-            min_xy = np.min(pts, axis=0) - contact_tol_px
-            max_xy = np.max(pts, axis=0) + contact_tol_px
-            bboxes.append((float(min_xy[0]), float(min_xy[1]), float(max_xy[0]), float(max_xy[1])))
-            trees.append(cKDTree(pts))
+            rot_bgr = composited
+            rot_alpha = alpha
 
+        out_h, out_w = rot_bgr.shape[:2]
+        ys, xs = np.where(rot_alpha > 127)
+        if len(xs) == 0:
+            return rot_bgr, (0.0, 0.0, float(out_w), float(out_h)), float(out_w), float(out_h)
+
+        wx0, wx1 = float(xs.min()), float(xs.max() + 1)
+        wy0, wy1 = float(ys.min()), float(ys.max() + 1)
+        patch = rot_bgr[int(wy0):int(wy1), int(wx0):int(wx1)]
+        return patch, (wx0, wy0, wx1, wy1), float(out_w), float(out_h)
+
+    def _warp_candidate(
+        angle_deg: float,
+    ) -> tuple[float, np.ndarray, tuple[float, float, float, float], float, float]:
+        rot_w, rot_h = _rotated_bbox_size(w, h, angle_deg)
+        out_w, out_h = max(1, int(round(rot_w))), max(1, int(round(rot_h)))
+        M = cv2.getRotationMatrix2D((0.5 * w, 0.5 * h), angle_deg, 1.0)
+        M[0, 2] += 0.5 * out_w - 0.5 * w
+        M[1, 2] += 0.5 * out_h - 0.5 * h
+
+        warped_bgr = cv2.warpAffine(
+            composited, M, (out_w, out_h), borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
+        )
+        warped_alpha = cv2.warpAffine(
+            alpha, M, (out_w, out_h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        )
+        warped_bgr = np.where(warped_alpha[:, :, None] > 127, warped_bgr, 255).astype(np.uint8)
+
+        wys, wxs = np.where(warped_alpha > 127)
+        if len(wxs) == 0:
+            return 0.0, warped_bgr, (0.0, 0.0, float(out_w), float(out_h)), float(out_w), float(out_h)
+
+        wx0, wx1 = float(wxs.min()), float(wxs.max() + 1)
+        wy0, wy1 = float(wys.min()), float(wys.max() + 1)
+        bbox_area = max((wx1 - wx0) * (wy1 - wy0), 1.0)
+        fill_ratio = float(len(wxs)) / bbox_area
+        patch = warped_bgr[int(wy0):int(wy1), int(wx0):int(wx1)]
+        return fill_ratio, patch, (wx0, wy0, wx1, wy1), float(out_w), float(out_h)
+
+    cand_pos = _warp_candidate(frag.rotation)
+    cand_neg = _warp_candidate(-frag.rotation)
+    best = cand_pos if cand_pos[0] >= cand_neg[0] else cand_neg
+    return best[1], best[2], best[3], best[4]
+
+
+def _extract_original_bbox_and_patch(
+    frag: ImageFragment,
+) -> tuple[tuple[float, float, float, float], np.ndarray]:
+    """
+    Returns the tight unrotated document bounding box `(x0, y0, x1, y1)` and
+    upright BGR crop for a ground-truth fragment in `original_fragments`.
+    In `original_fragments`, `(frag.original_x, frag.original_y)` is the unrotated
+    top-left position in the original document while `frag.data` is pre-rotated.
+    """
+    patch, (wx0, wy0, wx1, wy1), _, _ = _straighten_fragment_patch(frag)
+    upright_w = wx1 - wx0
+    upright_h = wy1 - wy0
+    x0 = float(frag.original_x)
+    y0 = float(frag.original_y)
+    return (x0, y0, x0 + upright_w, y0 + upright_h), patch
+
+
+def _extract_reconstructed_bbox_and_patch(
+    frag: ImageFragment,
+) -> tuple[tuple[float, float, float, float], np.ndarray]:
+    """
+    Returns the tight axis-aligned canvas bounding box `(x0, y0, x1, y1)` and
+    upright BGR crop for a fragment in `reconstructed_fragments`.
+    """
+    cx, cy = _fragment_center(frag)
+    patch, (wx0, wy0, wx1, wy1), out_w, out_h = _straighten_fragment_patch(frag)
+    x0 = cx - 0.5 * out_w + wx0
+    y0 = cy - 0.5 * out_h + wy0
+    x1 = cx - 0.5 * out_w + wx1
+    y1 = cy - 0.5 * out_h + wy1
+    return (x0, y0, x1, y1), patch
+
+
+def _rotate_patch_ccw_90(patch: np.ndarray, k: int) -> np.ndarray:
+    """Rotates an image patch counter-clockwise by `k * 90` degrees (`k` in 0..3)."""
+    k = k % 4
+    if k == 1:
+        return cv2.rotate(patch, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if k == 2:
+        return cv2.rotate(patch, cv2.ROTATE_180)
+    if k == 3:
+        return cv2.rotate(patch, cv2.ROTATE_90_CLOCKWISE)
+    return patch
+
+
+def _patch_similarity_error(orig_patch: np.ndarray, rec_patch: np.ndarray, k: int) -> float:
+    """
+    Computes visual mismatch between `orig_patch` rotated by `k * 90` deg CCW and `rec_patch`
+    using blurred grayscale MAE combined with horizontal/vertical ink projection profiles.
+    """
+    rot_orig = _rotate_patch_ccw_90(orig_patch, k)
+    rec_h, rec_w = rec_patch.shape[:2]
+    if rec_h == 0 or rec_w == 0:
+        return float("inf")
+
+    resized_orig = cv2.resize(rot_orig, (rec_w, rec_h), interpolation=cv2.INTER_AREA)
+    gray_o = cv2.cvtColor(resized_orig, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray_r = cv2.cvtColor(rec_patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    blur_o = cv2.GaussianBlur(gray_o, (11, 11), 3.0)
+    blur_r = cv2.GaussianBlur(gray_r, (11, 11), 3.0)
+    patch_mae = float(np.mean(np.abs(blur_o - blur_r)))
+
+    # 1D ink profiles (strongly penalizes 180-degree flips of text lines)
+    ink_o = 255.0 - gray_o
+    ink_r = 255.0 - gray_r
+    row_err = float(np.mean(np.abs(np.mean(ink_o, axis=1) - np.mean(ink_r, axis=1))))
+    col_err = float(np.mean(np.abs(np.mean(ink_o, axis=0) - np.mean(ink_r, axis=0))))
+
+    return patch_mae + 0.5 * (row_err + col_err)
+
+
+def _valid_rotations_for_aspect(
+    orig_patch: np.ndarray, rec_patch: np.ndarray, aspect_tol: float = 0.25
+) -> list[int]:
+    """Returns candidate `k` in {0, 1, 2, 3} whose rotated aspect ratio matches `rec_patch`."""
+    oh, ow = orig_patch.shape[:2]
+    rh, rw = rec_patch.shape[:2]
+    r_aspect = rw / max(float(rh), 1.0)
+
+    valid_k: list[int] = []
+    for k in range(4):
+        cand_w, cand_h = (ow, oh) if k % 2 == 0 else (oh, ow)
+        c_aspect = cand_w / max(float(cand_h), 1.0)
+        rel_diff = abs(c_aspect - r_aspect) / max(c_aspect, r_aspect, 1e-6)
+        if rel_diff <= aspect_tol:
+            valid_k.append(k)
+
+    return valid_k if valid_k else [0, 1, 2, 3]
+
+
+def _pair_rect_fragments_visually(
+    orig_bboxes: list[tuple[float, float, float, float]],
+    rec_bboxes: list[tuple[float, float, float, float]],
+    orig_patches: list[np.ndarray],
+    rec_patches: list[np.ndarray],
+) -> tuple[list[tuple[int, int]], list[dict[int, float]], int]:
+    """
+    Pairs original and reconstructed rectangular fragments 1-to-1 using direct
+    visual patch similarity across valid 90-degree rotations, plus a spatially
+    aligned tie-breaker for identical blank margin strips.
+    Returns `(sorted_index_pairs, per_pair_rotation_errors, global_k)`.
+    """
+    n_orig = len(orig_patches)
+    n_rec = len(rec_patches)
+
+    # Precompute pairwise visual errors for all valid 90-degree rotations
+    pair_rot_errors: list[list[dict[int, float]]] = [
+        [{} for _ in range(n_rec)] for _ in range(n_orig)
+    ]
+    visual_cost = np.zeros((n_orig, n_rec), dtype=np.float64)
+
+    for i, o_patch in enumerate(orig_patches):
+        oh, ow = o_patch.shape[:2]
+        o_area = float(oh * ow)
+        for j, r_patch in enumerate(rec_patches):
+            rh, rw = r_patch.shape[:2]
+            r_area = float(rh * rw)
+            area_diff = abs(o_area - r_area) / max(o_area, r_area, 1.0)
+
+            valid_ks = _valid_rotations_for_aspect(o_patch, r_patch)
+            errs = {k: _patch_similarity_error(o_patch, r_patch, k) for k in valid_ks}
+            pair_rot_errors[i][j] = errs
+            visual_cost[i, j] = min(errs.values()) + 25.0 * area_diff
+
+    # Initial assignment to find the most ink-rich anchor fragment
+    init_rows, init_cols = linear_sum_assignment(visual_cost)
+    anchor_i, anchor_j = max(
+        zip(init_rows, init_cols),
+        key=lambda ij: float(np.std(orig_patches[ij[0]])),
+    )
+
+    # Determine the anchor's true CCW 90-degree rotation `anchor_k`
+    anchor_errs = pair_rot_errors[anchor_i][anchor_j]
+    anchor_k = min(anchor_errs, key=anchor_errs.get)
+
+    # Align reconstructed bbox centers onto original canvas using `-anchor_k * 90` deg
+    ax_o = 0.5 * (orig_bboxes[anchor_i][0] + orig_bboxes[anchor_i][2])
+    ay_o = 0.5 * (orig_bboxes[anchor_i][1] + orig_bboxes[anchor_i][3])
+    ax_r = 0.5 * (rec_bboxes[anchor_j][0] + rec_bboxes[anchor_j][2])
+    ay_r = 0.5 * (rec_bboxes[anchor_j][1] + rec_bboxes[anchor_j][3])
+
+    inv_rad = math.radians(-90.0 * anchor_k)
+    cos_a, sin_a = math.cos(inv_rad), math.sin(inv_rad)
+
+    aligned_rec_centers: list[tuple[float, float]] = []
+    for bx0, by0, bx1, by1 in rec_bboxes:
+        dx = 0.5 * (bx0 + bx1) - ax_r
+        dy = 0.5 * (by0 + by1) - ay_r
+        aligned_rec_centers.append((
+            ax_o + cos_a * dx + sin_a * dy,
+            ay_o - sin_a * dx + cos_a * dy,
+        ))
+
+    # Refine assignment with a small spatial tie-breaker for blank margin pieces
+    full_cost = visual_cost.copy()
+    for i, (ox0, oy0, ox1, oy1) in enumerate(orig_bboxes):
+        ox, oy = 0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)
+        for j, (rx, ry) in enumerate(aligned_rec_centers):
+            full_cost[i, j] += 0.01 * math.hypot(ox - rx, oy - ry)
+
+    row_idx, col_idx = linear_sum_assignment(full_cost)
+    pairs = sorted(zip(row_idx.tolist(), col_idx.tolist()), key=lambda ij: ij[0])
+
+    # Majority-vote global rotation across ink-bearing fragments
+    votes: list[int] = []
+    chosen_errs_list: list[dict[int, float]] = []
+    for i, j in pairs:
+        errs = pair_rot_errors[i][j]
+        chosen_errs_list.append(errs)
+        if float(np.std(orig_patches[i])) > 8.0:
+            votes.append(min(errs, key=errs.get))
+
+    global_k = max(set(votes), key=votes.count) if votes else anchor_k
+    return pairs, chosen_errs_list, global_k
+
+
+def _detect_rect_contacts(
+    bboxes: list[tuple[float, float, float, float]],
+    side_maps: list[tuple[int, int, int, int]],
+    edge_gap_tol_px: float = 50.0,
+    min_overlap_ratio: float = 0.25,
+) -> tuple[set[ContactPair], float]:
+    """
+    Detects edge-to-edge contacts between axis-aligned rectangular fragments on the canvas.
+    Only checks parallel opposing sides (`RIGHT <-> LEFT` and `BOTTOM <-> TOP`) with no
+    intervening fragment in between. Returns `(contacts, max_detected_gap_px)`.
+    """
+    n = len(bboxes)
     contacts: set[ContactPair] = set()
+    max_gap_found = 0.0
+
+    def _has_intervening_x(
+        left_idx: int, right_idx: int, gap_x0: float, gap_x1: float, y_ov0: float, y_ov1: float
+    ) -> bool:
+        if gap_x1 <= gap_x0:
+            return False
+        ov_h = max(y_ov1 - y_ov0, 1.0)
+        for m in range(n):
+            if m == left_idx or m == right_idx:
+                continue
+            mx0, my0, mx1, my1 = bboxes[m]
+            mw = max(mx1 - mx0, 1.0)
+            m_cx = 0.5 * (mx0 + mx1)
+            if gap_x0 <= m_cx <= gap_x1:
+                x_blk = min(gap_x1, mx1) - max(gap_x0, mx0)
+                y_blk = min(y_ov1, my1) - max(y_ov0, my0)
+                if x_blk >= 0.5 * mw and y_blk >= 0.3 * ov_h:
+                    return True
+        return False
+
+    def _has_intervening_y(
+        top_idx: int, bottom_idx: int, gap_y0: float, gap_y1: float, x_ov0: float, x_ov1: float
+    ) -> bool:
+        if gap_y1 <= gap_y0:
+            return False
+        ov_w = max(x_ov1 - x_ov0, 1.0)
+        for m in range(n):
+            if m == top_idx or m == bottom_idx:
+                continue
+            mx0, my0, mx1, my1 = bboxes[m]
+            mh = max(my1 - my0, 1.0)
+            m_cy = 0.5 * (my0 + my1)
+            if gap_y0 <= m_cy <= gap_y1:
+                y_blk = min(gap_y1, my1) - max(gap_y0, my0)
+                x_blk = min(x_ov1, mx1) - max(x_ov0, mx0)
+                if y_blk >= 0.5 * mh and x_blk >= 0.3 * ov_w:
+                    return True
+        return False
 
     for i in range(n):
-        if bboxes[i] is None:
-            continue
-        ax1, ay1, ax2, ay2 = bboxes[i]
-        pts_i = canvas_contours[i]
-        sides_i = side_id_lists[i]
+        ax0, ay0, ax1, ay1 = bboxes[i]
+        aw = max(ax1 - ax0, 1.0)
+        ah = max(ay1 - ay0, 1.0)
+        acx, acy = 0.5 * (ax0 + ax1), 0.5 * (ay0 + ay1)
 
         for j in range(i + 1, n):
-            if bboxes[j] is None or trees[j] is None:
-                continue
-            bx1, by1, bx2, by2 = bboxes[j]
-            if ax2 < bx1 or bx2 < ax1 or ay2 < by1 or by2 < ay1:
-                continue
+            bx0, by0, bx1, by1 = bboxes[j]
+            bw = max(bx1 - bx0, 1.0)
+            bh = max(by1 - by0, 1.0)
+            bcx, bcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
 
-            dists, nn_idx = trees[j].query(pts_i, distance_upper_bound=contact_tol_px)
-            valid = np.isfinite(dists)
-            if np.count_nonzero(valid) < min_contact_px:
-                continue
+            y_ov0, y_ov1 = max(ay0, by0), min(ay1, by1)
+            y_overlap = y_ov1 - y_ov0
 
-            sides_j = side_id_lists[j]
-            pair_counts: dict[tuple[int, int], int] = {}
-            for s_a, s_b in zip(sides_i[valid], sides_j[nn_idx[valid]]):
-                key = (int(s_a), int(s_b))
-                pair_counts[key] = pair_counts.get(key, 0) + 1
+            x_ov0, x_ov1 = max(ax0, bx0), min(ax1, bx1)
+            x_overlap = x_ov1 - x_ov0
 
-            for (side_a, side_b), count in pair_counts.items():
-                len_a = int(np.count_nonzero(sides_i == side_a))
-                len_b = int(np.count_nonzero(sides_j == side_b))
-                required_px = min(min_contact_px, max(3, int(0.25 * min(len_a, len_b))))
+            # Horizontal adjacency: RIGHT <-> LEFT
+            if y_overlap >= min_overlap_ratio * min(ah, bh):
+                min_x_gap = -min(80.0, 0.25 * min(aw, bw))
+                max_x_gap = max(edge_gap_tol_px, 0.08 * min(aw, bw))
 
-                if count >= required_px:
-                    contacts.add(((i, side_a), (j, side_b)))
+                gap_lr = bx0 - ax1
+                if (
+                    acx < bcx
+                    and ax0 < bx0
+                    and ax1 < bx1
+                    and min_x_gap <= gap_lr <= max_x_gap
+                    and not _has_intervening_x(i, j, ax1, bx0, y_ov0, y_ov1)
+                ):
+                    contacts.add(((i, side_maps[i][SIDE_RIGHT]), (j, side_maps[j][SIDE_LEFT])))
+                    max_gap_found = max(max_gap_found, max(0.0, gap_lr))
+                    continue
 
-    return contacts
+                gap_rl = ax0 - bx1
+                if (
+                    bcx < acx
+                    and bx0 < ax0
+                    and bx1 < ax1
+                    and min_x_gap <= gap_rl <= max_x_gap
+                    and not _has_intervening_x(j, i, bx1, ax0, y_ov0, y_ov1)
+                ):
+                    contacts.add(((i, side_maps[i][SIDE_LEFT]), (j, side_maps[j][SIDE_RIGHT])))
+                    max_gap_found = max(max_gap_found, max(0.0, gap_rl))
+                    continue
 
-def format_contact_pair(pair: ContactPair) -> str:
-    (f1, s1), (f2, s2) = pair
-    return f"frag {f1} (side {s1}) <-> frag {f2} (side {s2})"
+            # Vertical adjacency: BOTTOM <-> TOP
+            if x_overlap >= min_overlap_ratio * min(aw, bw):
+                min_y_gap = -min(80.0, 0.25 * min(ah, bh))
+                max_y_gap = max(edge_gap_tol_px, 0.08 * min(ah, bh))
+
+                gap_tb = by0 - ay1
+                if (
+                    acy < bcy
+                    and ay0 < by0
+                    and ay1 < by1
+                    and min_y_gap <= gap_tb <= max_y_gap
+                    and not _has_intervening_y(i, j, ay1, by0, x_ov0, x_ov1)
+                ):
+                    contacts.add(((i, side_maps[i][SIDE_BOTTOM]), (j, side_maps[j][SIDE_TOP])))
+                    max_gap_found = max(max_gap_found, max(0.0, gap_tb))
+                    continue
+
+                gap_bt = ay0 - by1
+                if (
+                    bcy < acy
+                    and by0 < ay0
+                    and by1 < ay1
+                    and min_y_gap <= gap_bt <= max_y_gap
+                    and not _has_intervening_y(j, i, by1, ay0, x_ov0, x_ov1)
+                ):
+                    contacts.add(((i, side_maps[i][SIDE_TOP]), (j, side_maps[j][SIDE_BOTTOM])))
+                    max_gap_found = max(max_gap_found, max(0.0, gap_bt))
+                    continue
+
+    return contacts, max_gap_found
 
 
 def edge_contact_metrics(
     original_fragments: list[ImageFragment],
     reconstructed_fragments: list[ImageFragment],
-    contact_tol_px: float = 6.0,
-    min_contact_px: int = 8,
+    min_overlap_ratio: float = 0.25,
 ) -> dict[str, Any]:
-    matched_pairs = pair_fragments_one_to_one(original_fragments, reconstructed_fragments)
-    if len(matched_pairs) < 2:
+    """
+    Evaluates edge-to-edge adjacency accuracy for strips, rectangles, and segmented strips by:
+      1. Pairing each original fragment 1-to-1 with its reconstructed counterpart
+         via direct visual patch matching.
+      2. Determining each reconstructed fragment's 90-degree rotation `k` in {0, 1, 2, 3}
+         and mapping its canvas edges (top=0, right=1, bottom=2, left=3) back to original sides.
+      3. Measuring ground-truth cut gaps directly from the original layout and comparing
+         detected grid adjacencies against the ground-truth layout.
+    """
+    if len(original_fragments) < 2 or len(reconstructed_fragments) < 2:
         return {
             "gt_contacts": 0,
             "pred_contacts": 0,
@@ -279,36 +486,69 @@ def edge_contact_metrics(
             "correct_pairs": [],
             "wrong_pairs": [],
             "missed_pairs": [],
+            "debug_mapping": "",
         }
 
-    orig_id_to_idx = {id(f): idx for idx, f in enumerate(original_fragments)}
-    matched_pairs.sort(key=lambda pair: orig_id_to_idx[id(pair[0])])
+    orig_bboxes_all: list[tuple[float, float, float, float]] = []
+    rec_bboxes_all: list[tuple[float, float, float, float]] = []
+    orig_patches_all: list[np.ndarray] = []
+    rec_patches_all: list[np.ndarray] = []
 
-    orig_ordered = [p[0] for p in matched_pairs]
-    rec_ordered = [p[1] for p in matched_pairs]
+    for frag in original_fragments:
+        bbox, patch = _extract_original_bbox_and_patch(frag)
+        orig_bboxes_all.append(bbox)
+        orig_patches_all.append(patch)
 
-    orig_canvas_contours: list[np.ndarray] = []
-    rec_canvas_contours: list[np.ndarray] = []
-    orig_sides_all: list[np.ndarray] = []
-    rec_sides_all: list[np.ndarray] = []
+    for frag in reconstructed_fragments:
+        bbox, patch = _extract_reconstructed_bbox_and_patch(frag)
+        rec_bboxes_all.append(bbox)
+        rec_patches_all.append(patch)
 
-    for orig_frag, rec_frag in zip(orig_ordered, rec_ordered):
-        orig_local_pts, orig_sides = _extract_rect_contour_with_sides(orig_frag)
-        rec_local_pts, _ = _extract_rect_contour_with_sides(rec_frag)
-        rec_sides = _transfer_side_ids_to_reconstructed(
-            orig_frag, orig_local_pts, orig_sides, rec_frag, rec_local_pts
-        )
-
-        orig_canvas_contours.append(_local_points_to_canvas(orig_frag, orig_local_pts))
-        rec_canvas_contours.append(_local_points_to_canvas(rec_frag, rec_local_pts))
-        orig_sides_all.append(orig_sides)
-        rec_sides_all.append(rec_sides)
-
-    gt_set = _detect_contacts_on_canvas(
-        orig_ordered, orig_canvas_contours, orig_sides_all, contact_tol_px, min_contact_px
+    pairs, per_pair_errs, _ = _pair_rect_fragments_visually(
+        orig_bboxes_all, rec_bboxes_all, orig_patches_all, rec_patches_all
     )
-    pred_set = _detect_contacts_on_canvas(
-        rec_ordered, rec_canvas_contours, rec_sides_all, contact_tol_px, min_contact_px
+
+    # Ink-contrast-weighted consensus vote so blank margin pieces never outvote text pieces
+    weighted_votes: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+    for (orig_i, _), errs in zip(pairs, per_pair_errs):
+        ink_std = float(np.std(orig_patches_all[orig_i]))
+        if ink_std > 12.0 and errs:
+            sorted_vals = sorted(errs.values())
+            best_k = min(errs, key=errs.get)
+            margin = (sorted_vals[1] - sorted_vals[0]) if len(sorted_vals) > 1 else 10.0
+            weighted_votes[best_k] += (ink_std - 12.0) * max(margin, 1.0)
+
+    global_k = max(weighted_votes, key=weighted_votes.get) if any(weighted_votes.values()) else 0
+
+    orig_bboxes = [orig_bboxes_all[i] for i, _ in pairs]
+    rec_bboxes = [rec_bboxes_all[j] for _, j in pairs]
+
+    rec_side_maps: list[tuple[int, int, int, int]] = []
+    mapping_tokens: list[str] = []
+
+    for (orig_i, rec_j), errs in zip(pairs, per_pair_errs):
+        chosen_k = global_k if global_k in errs else min(errs, key=errs.get)
+        if float(np.std(orig_patches_all[orig_i])) > 15.0:
+            best_k = min(errs, key=errs.get)
+            if errs[best_k] < errs[chosen_k] - 12.0:
+                chosen_k = best_k
+
+        rec_side_maps.append(tuple((s + chosen_k) % 4 for s in range(4)))  # type: ignore[arg-type]
+        mapping_tokens.append(f"{orig_i}->{rec_j}(k={chosen_k})")
+
+    # Derive ground-truth contacts and cut-line gap directly from the original layout
+    doc_w = max(b[2] for b in orig_bboxes) - min(b[0] for b in orig_bboxes)
+    doc_h = max(b[3] for b in orig_bboxes) - min(b[1] for b in orig_bboxes)
+    gt_gap_tol = max(45.0, 0.04 * max(doc_w, doc_h))
+
+    identity_side_maps = [(0, 1, 2, 3)] * len(pairs)
+    gt_set, max_orig_gap = _detect_rect_contacts(
+        orig_bboxes, identity_side_maps, gt_gap_tol, min_overlap_ratio
+    )
+
+    rec_gap_tol = max(50.0, max_orig_gap + 35.0)
+    pred_set, _ = _detect_rect_contacts(
+        rec_bboxes, rec_side_maps, rec_gap_tol, min_overlap_ratio
     )
 
     correct_set = gt_set & pred_set
@@ -335,7 +575,14 @@ def edge_contact_metrics(
         "correct_pairs": [format_contact_pair(p) for p in sorted(correct_set)],
         "wrong_pairs": [format_contact_pair(p) for p in sorted(wrong_set)],
         "missed_pairs": [format_contact_pair(p) for p in sorted(missed_set)],
+        "debug_mapping": ", ".join(mapping_tokens),
     }
+
+
+def format_contact_pair(pair: ContactPair) -> str:
+    """Formats a canonical contact pair as a human-readable string."""
+    (f1, s1), (f2, s2) = pair
+    return f"frag {f1} ({_SIDE_NAMES[s1]}) <-> frag {f2} ({_SIDE_NAMES[s2]})"
 
 def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray]:
     """Extracts translation- and rotation-invariant shape + ink descriptors from a BGRA fragment."""
@@ -351,7 +598,7 @@ def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray
     compactness = (4.0 * np.pi * area) / max(perim * perim, 1.0)
 
     moments = cv2.moments(mask)
-    hu = cv2.HuMoments(moments).ravel()
+    hu = cv2.HuMoments(moments).ravel()[:2]
     hu_log = -np.sign(hu) * np.log10(np.maximum(np.abs(hu), 1e-12))
 
     # Appearance descriptors: BGR mean/std + normalized 16-bin grayscale histogram inside mask
@@ -739,9 +986,13 @@ def evaluate_reconstruction(
         contact_metrics = edge_contact_metrics(
             case.original_fragments,
             reconstructed_fragments,
-            contact_tol_px=6.0,
-            min_contact_px=8,
         )
+        if contact_metrics["correct_contacts"] < contact_metrics["gt_contacts"]:
+            print(
+                f"    [{reconstruct_name}] Contacts {contact_metrics['correct_contacts']}/{contact_metrics['gt_contacts']} | "
+                f"map=[{contact_metrics['debug_mapping']}] | "
+                f"wrong={contact_metrics['wrong_pairs']} | missed={contact_metrics['missed_pairs']}"
+            )
     else:
         contact_metrics = None
 
@@ -881,7 +1132,7 @@ def render_benchmark_preview(image: np.ndarray, row: dict[str, Any]) -> np.ndarr
     if row["gt_contacts"] != "-":
         line_3 += (
             f" | Contacts: {row['ok_contacts']}/{row['gt_contacts']} "
-            f"(precission: {row['contact_prec']}, F1: {row['contact_f1']})"
+            f"(precision: {row['contact_prec']}, F1: {row['contact_f1']})"
         )
 
     x_pad = int(16 * font_scale)
@@ -924,7 +1175,7 @@ def show_benchmark_viewer(previews: list[tuple[str, np.ndarray]]) -> None:
 if __name__ == "__main__":
     # TODO: add more documents and scenarios
     docs_dir = DATA_DIR / "full_docs"
-    doc_paths = sorted(docs_dir.glob("*.tif"))[:5] # + png
+    doc_paths = sorted(docs_dir.glob("*.tif"))[:1] # + png
 
     device = default_device()
     if not EDGE_WEIGHTS_PATH.is_file():
@@ -936,15 +1187,25 @@ if __name__ == "__main__":
     SHOW_PREVIEW = True
 
     splitting_scenarios = [
-        {
-            "splitting_method": SplittingMethod.EVEN_VERTICAL,
-            "splitting_params": {"strips_vertical_n": 7},
-            "rotation_option": RotationOption.NO_ROTATION.value,
-        },
+        # {
+        #     "splitting_method": SplittingMethod.EVEN_VERTICAL,
+        #     "splitting_params": {"strips_vertical_n": 8},
+        #     "rotation_option": RotationOption.NO_ROTATION.value,
+        # },
         # {
         #     "splitting_method": SplittingMethod.EVEN_RECTANGLES,
-        #     "splitting_params": {"strips_vertical_n": 3, "strips_horizontal_n": 3},
+        #     "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 3},
         #     "rotation_option": RotationOption.ROTATION_90DEG.value,
+        # },
+        {
+            "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
+            "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
+            "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        },
+        # {
+        #     "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
+        #     "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
         # },
         # {
         #     "splitting_method": SplittingMethod.VORONOI_POLYGONS,
@@ -1022,11 +1283,6 @@ if __name__ == "__main__":
                 edge_pixel_option=EdgePixelAttributionOption.DISAPPEAR.value,
                 rotation_option=split_cfg["rotation_option"],
                 seed=42,
-            )
-
-            print(
-                f"[{doc_path.stem}] Split: {case.splitting_method.value} -> "
-                f"Detected shape: {case.detected_shape.value} ({len(case.extracted_fragments)} frags)"
             )
 
             for rec_cfg in reconstruct_scenarios:
