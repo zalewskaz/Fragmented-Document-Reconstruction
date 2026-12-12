@@ -1057,7 +1057,7 @@ class EvolutionaryAlgorithm:
         history_all = []
 
         pbar = tqdm(range(generations), desc="Evolution")
-        for gen in range(generations):
+        for gen in pbar:
             progress = gen / generations
             children = []
 
