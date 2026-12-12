@@ -1049,7 +1049,7 @@ class EvolutionaryAlgorithm:
         
     def train(self, generations=1000):
         # Initial evaluation
-        eval_results = [self.objective_func(ind) for ind in tqdm(self.population, desc="Initialization")]
+        eval_results = [self.objective_func(ind) for ind in self.population]
         scores = np.array([r[0] for r in eval_results])
         pair_sets = [r[1] for r in eval_results]
 
@@ -1057,7 +1057,7 @@ class EvolutionaryAlgorithm:
         history_all = []
 
         pbar = tqdm(range(generations), desc="Evolution")
-        for gen in pbar:
+        for gen in range(generations):
             progress = gen / generations
             children = []
 
