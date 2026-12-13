@@ -1293,11 +1293,20 @@ def run_evolution_cluster(
     if progress_callback is not None:
         progress_callback(0.0, "Straightening & orienting fragments...")
 
-    straightened = straighten_fragments(fragments, stop_callback)
+    straightened = (
+        straighten_fragments(fragments, stop_callback)
+        if stop_callback is not None
+        else straighten_fragments(fragments)
+    )
     if stopped():
         return None, []
 
-    oriented_results = orient_fragments([frag for frag, _ in straightened], stop_callback)
+    oriented_input = [frag for frag, _ in straightened]
+    oriented_results = (
+        orient_fragments(oriented_input, stop_callback)
+        if stop_callback is not None
+        else orient_fragments(oriented_input)
+    )
     if stopped():
         return None, []
 
@@ -1352,7 +1361,14 @@ def run_evolution_cluster(
         mutation_prob=mutation_prob,
     )
 
-    best_individual, best_score, _, _ = ea.train(generations=generations, progress_callback=progress_callback, stop_callback=stop_callback,)
+    if progress_callback is None and stop_callback is None:
+        best_individual, best_score, _, _ = ea.train(generations=generations)
+    else:
+        best_individual, best_score, _, _ = ea.train(
+            generations=generations,
+            progress_callback=progress_callback,
+            stop_callback=stop_callback,
+        )
 
     if stopped():
         return None, []
