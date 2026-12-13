@@ -1047,7 +1047,10 @@ class EvolutionaryAlgorithm:
             
         return population
         
-    def train(self, generations=1000):
+    def train(self, generations=1000, progress_callback=None, stop_callback=None):
+        if progress_callback is not None:
+            progress_callback(0.05, "Evaluating initial population...")
+
         # Initial evaluation
         eval_results = [self.objective_func(ind) for ind in self.population]
         scores = np.array([r[0] for r in eval_results])
@@ -1056,8 +1059,10 @@ class EvolutionaryAlgorithm:
         history_best = []
         history_all = []
 
-        pbar = tqdm(range(generations), desc="Evolution")
+        pbar = tqdm(range(generations), desc="Evolution", disable=(progress_callback is not None))
         for gen in pbar:
+            if stop_callback is not None and stop_callback():
+                break
             progress = gen / generations
             children = []
 
@@ -1103,6 +1108,11 @@ class EvolutionaryAlgorithm:
 
             best_current_score = np.min(scores)
             pbar.set_postfix({"best_score": round(best_current_score, 2)})
+
+            if progress_callback is not None:
+                # 0.05..0.98 reserved for generations (0.00..0.05 preprocessing, 0.98..1.00 rendering)
+                overall = 0.05 + 0.93 * ((gen + 1) / max(1, generations))
+                progress_callback(overall, f"Gen {gen + 1}/{generations}")
             
             history_best.append(best_current_score)
             history_all.append(scores.copy())
@@ -1271,15 +1281,31 @@ def run_evolution_cluster(
     w_ink_match: float = 300.0,
     width: int = 2480,
     height: int = 3508,
+    progress_callback=None,
+    stop_callback=None,
 ):
+    def stopped() -> bool:
+        return stop_callback is not None and stop_callback()
+    
     if not fragments:
         return np.zeros((height, width, 4), dtype=np.uint8), []
 
-    straightened = straighten_fragments(fragments)
-    oriented_results = orient_fragments([frag for frag, _ in straightened])
+    if progress_callback is not None:
+        progress_callback(0.0, "Straightening & orienting fragments...")
+
+    straightened = straighten_fragments(fragments, stop_callback)
+    if stopped():
+        return None, []
+
+    oriented_results = orient_fragments([frag for frag, _ in straightened], stop_callback)
+    if stopped():
+        return None, []
 
     fragments = [frag for frag, _ in oriented_results]
     ocr_known = [known for _, known in oriented_results]
+
+    if progress_callback is not None:
+        progress_callback(0.03, "Extracting contour anchors...")
 
     width, height = calculate_optimal_board_size(fragments)
     contour_anchors = extract_contour_anchors(
@@ -1289,6 +1315,8 @@ def run_evolution_cluster(
         min_edge_len=min_edge_len,
         epsilon=epsilon,
     )
+    if stopped():
+        return None, []
 
     if funkhouser:
         precompute_pairwise_matches(contour_anchors, top_k=top_k)
@@ -1324,7 +1352,13 @@ def run_evolution_cluster(
         mutation_prob=mutation_prob,
     )
 
-    best_individual, best_score, _, _ = ea.train(generations=generations)
+    best_individual, best_score, _, _ = ea.train(generations=generations, progress_callback=progress_callback, stop_callback=stop_callback,)
+
+    if stopped():
+        return None, []
+
+    if progress_callback is not None:
+        progress_callback(0.99, "Rendering reconstruction...")
 
     best_layout = decode_path_to_layout(best_individual, fragments, contour_anchors, width, height)
     result_matrix = render_reconstruction(
@@ -1334,5 +1368,8 @@ def run_evolution_cluster(
         board_height=height,
     )
     reconstructed_fragments = _build_reconstructed_fragments(fragments, best_layout)
+
+    if progress_callback is not None:
+        progress_callback(1.0, "Done")
 
     return result_matrix, reconstructed_fragments
