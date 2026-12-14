@@ -824,6 +824,7 @@ def reconstruct_atsp_ortools(
     variance_threshold: float = 10.0,
     ratio_normalization: bool = False,
     use_best_buddies: bool = False,
+    stop_callback=None,
 ) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Reconstructs strips by solving an Asymmetric TSP with a dummy node
@@ -913,8 +914,13 @@ def reconstruct_atsp_ortools(
         routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
     )
     search_params.time_limit.seconds = time_limit_seconds
+    if stop_callback is not None:
+        # the solver checks it during the search and ends with the best order found so far
+        routing.AddSearchMonitor(routing.solver().CustomLimit(stop_callback))
 
     solution = routing.SolveWithParameters(search_params)
+    if not solution and stop_callback is not None and stop_callback():
+        return None, []
     if not solution:
         # Fallback if solver fails to find a solution within the time limit
         print("failed to find an ATSP solution within the time limit; using fallback instead")
@@ -964,11 +970,14 @@ def run_pairwise(
     blank_edge_protection: bool = True,
     variance_threshold: float = 10.0,
     ratio_normalization: bool = False,
-    use_best_buddies: bool = False
+    use_best_buddies: bool = False,
+    stop_callback=None,
 ):
     processed_fragments = process_fragments(fragments, mgc_cols=mgc_cols)
     if not processed_fragments:
         return None
+    if stop_callback is not None and stop_callback():
+        return None, []
 
     match matching_algorithm:
         case "atsp":
@@ -978,7 +987,8 @@ def run_pairwise(
                 blank_edge_protection=blank_edge_protection,
                 variance_threshold=variance_threshold,
                 ratio_normalization=ratio_normalization,
-                use_best_buddies=use_best_buddies
+                use_best_buddies=use_best_buddies,
+                stop_callback=stop_callback,
             )
         case "greedy recursive":
             reconstruction_function = partial(

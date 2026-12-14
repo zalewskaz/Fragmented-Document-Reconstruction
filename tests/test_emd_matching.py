@@ -466,3 +466,10 @@ def test_run_emd_reconstructs_straight_text_cut_pieces():
     cx1, cy1 = _rotated_bbox_center(frags[1])
     assert cx1 > cx0
     assert abs(cy1 - cy0) <= 45.0
+
+def test_pair_gets_no_match_after_stop():
+    """After Stop the search for the common boundary ends before the first seed."""
+    left = emd.preprocess_fragment(_make_rect_fragment(80, 80, with_text=True))
+    right = emd.preprocess_fragment(_make_rect_fragment(80, 80, with_text=True))
+
+    assert emd.find_longest_common_boundary(left, right, stop_callback=lambda: True) == (0.0, None)
