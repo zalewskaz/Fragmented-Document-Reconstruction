@@ -35,10 +35,10 @@ It takes a few minutes.
 
 | folder | pages | what it's for |
 |---|---|---|
-| `data/train_docs/train` | 6542 | training |
-| `data/train_docs/val` | 415 | choosing methods and settings |
-| `data/train_docs/test` | 343 | checking after training |
-| `data/final_test` | 400 | **only the final results, used once, at the very end** |
+| `data/train_docs/train` | 5307 | training |
+| `data/train_docs/val` | 773 | choosing methods and settings |
+| `data/train_docs/test` | 745 | checking after training |
+| `data/final_test` | 795 | **only the final results, used once, at the very end** |
 
 Different numbers mean different archives. To check them, compare the checksums (`shasum -a 256 <file>`, on Windows
 `certutil -hashfile <file> SHA256`):

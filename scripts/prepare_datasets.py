@@ -1,8 +1,11 @@
 """
 Chooses the pages of all the sets from the Tobacco800 and RVL-CDIP archives (zip files from Kaggle):
 
-- data/train_docs: pages for training (train), validation (val) and test (test). Documents are divided 70/15/15 and then
-  more pages are added to the training ones,
+All the pages are divided by documents 70/10/10/10 into:
+
+- data/train_docs/train: training,
+- data/train_docs/val: validation - choosing the epoch, methods and settings,
+- data/train_docs/test: checking the network after training,
 - data/final_test: must not be used for training, for choosing the method or any setting - only once, for the results
   that are reported.
 
@@ -45,37 +48,26 @@ def document_name(path: Path) -> str:
     return match.group(1) if match else path.stem
 
 
-def page_group(path: Path) -> str:
-    """Like document_name, but pages with less typical names (e.g. -full_2, -var) are groups of their own."""
-    match = re.fullmatch(r"([a-z]{3}\d{2}[a-z]\d{2})(-page\d+)?(_\d+)?", path.stem)
-    return match.group(1) if match else path.stem
+# share of the documents in every set
+SHARES = {"train": 0.7, "val": 0.1, "test": 0.1, "final_test": 0.1}
 
 
 def split_documents(paths: list[Path], seed: int = 0) -> dict[str, list[Path]]:
-    """
-    Divides the pages into train (70%), val (15%) and test (15%), all the pages of one document in the same set.
-
-    The groups from `page_group` are drawn, because the network was trained on that draw - drawing whole documents would
-    mix the sets up. A document with groups in different sets is then put in the first one of train, val and test, so
-    no page that could have been trained on gets into val or test.
-    """
-    groups = {}
+    """Divides the pages into the sets of SHARES by drawing documents, so all the pages of one document are in the same
+    set. Every set but train gets its share rounded, at least one document; train gets the rest."""
+    documents = {}
     for path in paths:
-        groups.setdefault(page_group(path), []).append(path)
-    names = shuffled(sorted(groups), seed)
-    if len(names) < 3:
-        raise ValueError(f"At least 3 documents are needed, found {len(names)}")
-    held_out = max(1, round(0.15 * len(names)))
-    drawn = {"train": names[2 * held_out:], "val": names[:held_out], "test": names[held_out:2 * held_out]}
-
-    set_of_document = {}
-    for part, chosen in drawn.items():
-        for name in chosen:
-            set_of_document.setdefault(document_name(groups[name][0]), part)
-    sets = {part: [] for part in drawn}
-    for name in names:
-        sets[set_of_document[document_name(groups[name][0])]].extend(groups[name])
-    return sets
+        documents.setdefault(document_name(path), []).append(path)
+    names = shuffled(sorted(documents), seed)
+    if len(names) < len(SHARES):
+        raise ValueError(f"At least {len(SHARES)} documents are needed, found {len(names)}")
+    drawn, start = {}, 0
+    for part, share in SHARES.items():
+        if part != "train":
+            count = max(1, round(share * len(names)))
+            drawn[part], start = names[start:start + count], start + count
+    drawn["train"] = names[start:]
+    return {part: [path for name in drawn[part] for path in documents[name]] for part in SHARES}
 
 
 def page_hash(page: np.ndarray) -> np.ndarray:
@@ -181,9 +173,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tobacco", type=Path, required=True)
     parser.add_argument("--rvl", type=Path, required=True)
-    parser.add_argument("--train-per-class", type=int, default=80)
-    parser.add_argument("--final-per-class", type=int, default=25)
-    parser.add_argument("--extra-per-class", type=int, default=300)
+    parser.add_argument("--rvl-per-class", type=int, default=400, help="pages taken from every class of RVL-CDIP")
     parser.add_argument("--out", type=Path, default=root / "data", help="where the folders of the sets are made")
     args = parser.parse_args()
     train_docs, final_test = args.out / "train_docs", args.out / "final_test"
@@ -192,11 +182,10 @@ def main():
             sys.exit(f"{folder} isn't empty - the sets are chosen only once")
 
     chooser = Chooser(root / "data" / "full_docs")
-    used = set()
-    # train_docs: all the suitable pages of Tobacco800...
+    # all the suitable pages of Tobacco800...
     with zipfile.ZipFile(args.tobacco) as archive:
-        used.update(take(archive, image_names(archive), None, train_docs, chooser))
-    report("train_docs, Tobacco800:", chooser)
+        take(archive, image_names(archive), None, train_docs, chooser)
+    report("Tobacco800:", chooser)
 
     with zipfile.ZipFile(args.rvl) as archive:
         # ...and the same number of random pages of every class of RVL-CDIP (the class is the name of the folder)
@@ -204,26 +193,15 @@ def main():
         for name in image_names(archive):
             classes[Path(name).parent.name].append(name)
         for _, names in sorted(classes.items()):
-            used.update(take(archive, shuffled(names, 0), args.train_per_class, train_docs, chooser))
-        report("train_docs, RVL-CDIP:", chooser)
-        for part, paths in split_documents(sorted(train_docs.iterdir())).items():
-            (train_docs / part).mkdir()
-            for path in paths:
-                path.rename(train_docs / part / path.name)
-            print(f"  {part}: {len(paths)}")
+            take(archive, shuffled(names, 0), args.rvl_per_class, train_docs, chooser)
+        report("RVL-CDIP:", chooser)
 
-        # for the other sets only the documents without any page in train_docs are left
-        used_documents = {document_name(Path(name)) for name in used}
-        left = {
-            label: shuffled([n for n in names if document_name(Path(n)) not in used_documents], 1)[::-1]
-            for label, names in classes.items()
-        }
-        # take() removes the pages it looked at, so the training gets only those that final_test didn't;
-        # the final test is complete before the first additional training page is chosen
-        for folder, per_class in ((final_test, args.final_per_class), (train_docs / "train", args.extra_per_class)):
-            for label in sorted(left):
-                take(archive, left[label], per_class, folder, chooser)
-            report(f"added to {folder.relative_to(args.out)}:", chooser)
+    folders = {part: train_docs / part for part in SHARES} | {"final_test": final_test}
+    for part, paths in split_documents(sorted(train_docs.iterdir())).items():
+        folders[part].mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            path.rename(folders[part] / path.name)
+        print(f"  {part}: {len(paths)}")
 
 
 if __name__ == "__main__":
