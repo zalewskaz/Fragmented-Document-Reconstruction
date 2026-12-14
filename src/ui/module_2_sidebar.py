@@ -28,6 +28,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
         self.init_extract(frame=self.extract_frame, cmd_run=cmd_run_extract, cmd_straighten=cmd_straighten)
         self.init_reconstruct(frame=self.reconstruct_frame, cmd_run=cmd_run_reconstruct, cmd_save=cmd_save, cmd_stop=cmd_stop)
+        self.batch_mode = False  # a folder is loaded: Run & Save extracts and reconstructs every image itself
         self.set_reconstruct_enabled(False)
         self.save_enabled = False  # the Save button starts greyed out
 
@@ -600,13 +601,17 @@ class SidebarFrameModule2(ctk.CTkFrame):
         self.save_button.configure(state="normal" if enabled else "disabled")
 
     def set_reconstruct_enabled(self, enabled: bool):
-        """Enables or disables the options that need extracted fragments: straightening and reconstruction."""
+        """
+        Enables or disables the options that need extracted fragments: straightening and reconstruction.
+        In batch mode Run & Save is always enabled - it extracts the fragments of every image itself.
+        """
         self.reconstruct_enabled = enabled
         self.straighten_button.configure(state="normal" if enabled else "disabled")
-        self.run_button.configure(state="normal" if enabled else "disabled")
+        self.run_button.configure(state="normal" if enabled or self.batch_mode else "disabled")
 
     def set_batch_mode(self, is_batch: bool):
         """Configures the UI layout for batch mode (one "Run & Save" button) or single mode (separate "Run" and "Save" buttons)."""
+        self.batch_mode = is_batch
         if is_batch:
             self.run_button.configure(text="Run & Save")
             self.save_button.grid_remove()
@@ -615,6 +620,7 @@ class SidebarFrameModule2(ctk.CTkFrame):
             self.run_button.configure(text="Run")
             self.run_button.grid_configure(columnspan=1, padx=(0, 4))
             self.save_button.grid()
+        self.set_reconstruct_enabled(self.reconstruct_enabled)
         self.set_save_enabled(False)
 
     def get_reconstruction_method(self):
