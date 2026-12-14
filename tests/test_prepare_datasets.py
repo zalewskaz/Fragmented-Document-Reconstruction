@@ -1,4 +1,3 @@
-import random
 import subprocess
 import sys
 import zipfile
@@ -53,7 +52,7 @@ def chooser(tmp_path):
 def test_documents_are_never_shared_between_the_sets():
     paths = [Path(f"{k}.png") for k in range(20)]
     sets = split_documents(paths)
-    assert {part: len(pages) for part, pages in sets.items()} == {"train": 14, "val": 3, "test": 3}
+    assert {part: len(pages) for part, pages in sets.items()} == {"train": 14, "val": 2, "test": 2, "final_test": 2}
     assert set().union(*sets.values()) == set(paths)
     assert split_documents(paths) == sets
 
@@ -88,15 +87,6 @@ def test_document_with_unusual_names_is_in_one_set():
     assert sorted(path for pages in sets.values() for path in pages) == sorted(paths)
     names = [{document_name(path) for path in pages} for pages in sets.values()]
     assert sum(len(part) for part in names) == len(set().union(*names)) == 20
-
-
-def test_page_drawn_for_training_never_leaves_it():
-    """The document goes to the training set as a whole if any of its pages was drawn for it."""
-    paths = [Path(f"aa{chr(97 + k)}97e00{end}.png") for k in range(20) for end in ("", "-var", "-full")]
-    names = [path.stem for path in paths]
-    random.Random(0).shuffle(order := sorted(names))
-    drawn_for_training = set(order[2 * round(0.15 * len(order)):])
-    assert drawn_for_training <= {path.stem for path in split_documents(paths)["train"]}
 
 
 # ---------------------------------------------------------------------
@@ -259,7 +249,7 @@ def archives(tmp_path):
 def run(monkeypatch, archives, out: Path):
     monkeypatch.setattr("sys.argv", [
         "prepare_datasets.py", "--tobacco", str(archives[0]), "--rvl", str(archives[1]), "--out", str(out),
-        "--train-per-class", "5", "--final-per-class", "3", "--extra-per-class", "4",
+        "--rvl-per-class", "6",
     ])
     prepare_datasets.main()
 
@@ -276,11 +266,9 @@ def test_script_makes_all_the_sets(monkeypatch, tmp_path, archives):
     run(monkeypatch, archives, tmp_path / "out")
     folders = {name: list((tmp_path / "out" / name).iterdir())
                for name in ("train_docs/train", "train_docs/val", "train_docs/test", "final_test")}
-    # 20 pages of Tobacco800, 2 x 5 of RVL-CDIP and 2 x 4 added later
-    assert sum(len(pages) for name, pages in folders.items() if name != "final_test") == 20 + 10 + 8
+    # 20 pages of Tobacco800 (10 documents) and 2 x 6 of RVL-CDIP (12 documents)
+    assert sum(len(pages) for pages in folders.values()) == 20 + 12
     assert all(folders.values())
-    # 3 pages of every class; the first digit of the name is the class
-    assert sorted(path.name[0] for path in folders["final_test"]) == ["0"] * 3 + ["1"] * 3
     # nothing else is left in train_docs
     assert sorted(path.name for path in (tmp_path / "out" / "train_docs").iterdir()) == ["test", "train", "val"]
 
