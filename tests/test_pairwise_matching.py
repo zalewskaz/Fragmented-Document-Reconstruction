@@ -1,10 +1,3 @@
-"""
-Automated pytest suite for pairwise_matching.py (unrotated vertical strips).
-
-Adjust `import pairwise_matching as pm` if your module lives in a package
-(e.g., `from src import pairwise_matching as pm`).
-"""
-
 import numpy as np
 import pytest
 

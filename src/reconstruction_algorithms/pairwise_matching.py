@@ -231,19 +231,44 @@ def extract_both_side_anchors(
     return assembled_left, assembled_right
 
 
-def _unpack_strips(assembled: list[dict]) -> list[np.ndarray]:
-    images_to_combine: list[np.ndarray] = []
+def _unpack_strips(assembled: list[dict]) -> list[dict]:
+    strips: list[dict] = []
     for block in assembled:
         if 'strips' in block:
-            images_to_combine.extend(block['strips'])
+            strips.extend(block['strips'])
         else:
-            images_to_combine.append(block['cropped_data'])
-    return images_to_combine
+            strips.append(block)
+    return strips
 
 # ======================
 # FRAGMENT PREPROCESSING
 # ======================
 
+def filter_by_median_height(
+    fragments_list: list[ImageFragment],
+    max_height_diff: int = 10,
+) -> list[ImageFragment]:
+    """
+    Discards any strip whose height is more than `max_height_diff` pixels
+    shorter or longer than the median height.
+    """
+    valid = [
+        f for f in fragments_list
+        if f.data is not None and f.data.size > 0 and f.data.shape[0] > 0
+    ]
+    if not valid:
+        return []
+
+    median_height = float(np.median([f.data.shape[0] for f in valid]))
+    kept = [f for f in valid if abs(f.data.shape[0] - median_height) <= max_height_diff]
+
+    dropped = len(valid) - len(kept)
+    if dropped > 0:
+        print(
+            f"Discarded {dropped} strip(s) more than {max_height_diff}px "
+            f"from median height ({median_height:.1f}px)."
+        )
+    return kept
 
 def blur_fragment_preserve_alpha(
     bgra_data: np.ndarray,
@@ -289,6 +314,7 @@ def is_blank_edge(edge_chain: np.ndarray, variance_threshold: float = 10.0) -> b
 def process_fragments(
     fragments_list: list[ImageFragment],
     mgc_cols: int = 5,
+    max_height_diff: int = 10,
 ) -> list[dict]:
     """
     Pre-processes unrotated vertical strip fragments by cropping transparent
@@ -298,6 +324,12 @@ def process_fragments(
     if not fragments_list:
         return []
 
+    fragments_list = filter_by_median_height(
+        fragments_list, max_height_diff=max_height_diff
+    )
+    if not fragments_list:
+        return []
+    
     def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
         return cv2.cvtColor(
             col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
@@ -377,64 +409,101 @@ def process_fragments(
 # SCORING FUNCTIONS
 # =================
 
+def _best_vertical_shift_score(
+    h1: int,
+    h2: int,
+    eval_overlap: Callable[[int, int, int], float],
+    max_offset: int = 5,
+) -> tuple[float, int]:
+    """
+    Evaluates `eval_overlap(start_left, start_right, overlap_len)` for every
+    vertical offset `dy` in [-max_offset, +max_offset], where:
+      - dy = +5: left strip is 5px higher than right strip
+      - dy = -5: left strip is 5px lower than right strip
+    Returns (best_score, best_dy).
+    """
+    best_score = float('inf')
+    best_dy = 0
+
+    for dy in range(-max_offset, max_offset + 1):
+        start_l = max(0, dy)
+        start_r = max(0, -dy)
+        overlap = min(h1 - start_l, h2 - start_r)
+        if overlap <= 0:
+            continue
+
+        score = eval_overlap(start_l, start_r, overlap)
+        if score < best_score:
+            best_score = score
+            best_dy = dy
+
+    return best_score, best_dy
+
 def score_compare_edge_pixels(
     left_frag: dict,
     right_frag: dict,
     blur_weight: float = 0.5,
-    norm: str = "L1"
-) -> float:
-    """
-    Scores compatibility of attaching right_frag to the right of left_frag
-    using a weighted sum of blurred and unblurred edge differences.
-    blur_weight should be between 0.0 and 1.0.
-    """
+    norm: str = "L1",
+    max_vertical_offset: int = 5,
+    return_offset: bool = False,
+) -> float | tuple[float, int]:
     edge1 = left_frag['right_chain']
     edge2 = right_frag['left_chain']
     edge1_blurred = left_frag['right_chain_blurred']
     edge2_blurred = right_frag['left_chain_blurred']
 
-    if norm == "L2": # MSE
-        unblurred_score = np.sum((edge1 - edge2) ** 2)
-        blurred_score = np.sum((edge1_blurred - edge2_blurred) ** 2)
-    else: # L1 = MAE
-        unblurred_score = np.sum(np.abs(edge1 - edge2))
-        blurred_score = np.sum(np.abs(edge1_blurred - edge2_blurred))
-    
-    return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
+    def eval_overlap(sl: int, sr: int, ov: int) -> float:
+        e1 = edge1[sl:sl + ov]
+        e2 = edge2[sr:sr + ov]
+        eb1 = edge1_blurred[sl:sl + ov]
+        eb2 = edge2_blurred[sr:sr + ov]
+        if norm == "L2":
+            unblurred = float(np.mean((e1 - e2) ** 2))
+            blurred = float(np.mean((eb1 - eb2) ** 2))
+        else:
+            unblurred = float(np.mean(np.abs(e1 - e2)))
+            blurred = float(np.mean(np.abs(eb1 - eb2)))
+        return blur_weight * blurred + (1.0 - blur_weight) * unblurred
+
+    best_score, best_dy = _best_vertical_shift_score(
+        len(edge1), len(edge2), eval_overlap, max_offset=max_vertical_offset
+    )
+    return (best_score, best_dy) if return_offset else best_score
 
 
 def score_linear_gradient_extrapolation(
     left_frag: dict,
     right_frag: dict,
     blur_weight: float = 0.5,
-    norm: str = "L1"
-) -> float:
-    """
-    Scores compatibility of attaching right_frag to the right of left_frag
-    using a weighted sum of blurred and unblurred symmetric linear gradient
-    extrapolation errors.
-    """
-    def compute_error(pred_right: np.ndarray, actual_right: np.ndarray,
-                      pred_left: np.ndarray, actual_left: np.ndarray) -> float:
-        err_lr = np.abs(pred_right - actual_right)
-        err_rl = np.abs(pred_left - actual_left)
-        combined_err = err_lr + err_rl
+    norm: str = "L1",
+    max_vertical_offset: int = 5,
+    return_offset: bool = False,
+) -> float | tuple[float, int]:
+    pr = left_frag['pred_right_chain']
+    ar = right_frag['left_chain']
+    pl = right_frag['pred_left_chain']
+    al = left_frag['right_chain']
 
+    pr_b = left_frag['pred_right_chain_blurred']
+    ar_b = right_frag['left_chain_blurred']
+    pl_b = right_frag['pred_left_chain_blurred']
+    al_b = left_frag['right_chain_blurred']
+
+    def eval_overlap(sl: int, sr: int, ov: int) -> float:
+        err = np.abs(pr[sl:sl + ov] - ar[sr:sr + ov]) + np.abs(pl[sr:sr + ov] - al[sl:sl + ov])
+        err_b = np.abs(pr_b[sl:sl + ov] - ar_b[sr:sr + ov]) + np.abs(pl_b[sr:sr + ov] - al_b[sl:sl + ov])
         if norm == "L2":
-            return float(np.sum(combined_err ** 2))
-        else:  # L1
-            return float(np.sum(combined_err))
+            unblurred = float(np.mean(err ** 2))
+            blurred = float(np.mean(err_b ** 2))
+        else:
+            unblurred = float(np.mean(err))
+            blurred = float(np.mean(err_b))
+        return blur_weight * blurred + (1.0 - blur_weight) * unblurred
 
-    unblurred_score = compute_error(
-        left_frag['pred_right_chain'], right_frag['left_chain'],
-        right_frag['pred_left_chain'], left_frag['right_chain'],
+    best_score, best_dy = _best_vertical_shift_score(
+        len(al), len(ar), eval_overlap, max_offset=max_vertical_offset
     )
-    blurred_score = compute_error(
-        left_frag['pred_right_chain_blurred'], right_frag['left_chain_blurred'],
-        right_frag['pred_left_chain_blurred'], left_frag['right_chain_blurred'],
-    )
-
-    return float(blur_weight * blurred_score + (1.0 - blur_weight) * unblurred_score)
+    return (best_score, best_dy) if return_offset else best_score
 
 
 # 1D equivalent of Gallagher's dummy gradients to regularize completely flat margins
@@ -478,24 +547,25 @@ def compute_border_gradient_stats(
 def score_mahalanobis_gradient_compatibility(
     left_frag: dict,
     right_frag: dict,
-) -> float:
-    """
-    Computes the symmetric 1D Mahalanobis Gradient Compatibility (MGC) cost
-    between left_frag's right edge and right_frag's left edge.
-    """
+    max_vertical_offset: int = 5,
+    return_offset: bool = False,
+) -> float | tuple[float, int]:
     left_border = left_frag['right_chain']
     right_border = right_frag['left_chain']
 
-    # direction 1: left -> right seam jump normalized by left_frag's right-border variance
-    seam_grad_lr = right_border - left_border
-    dist_lr = np.sum(((seam_grad_lr - left_frag['mgc_right_mean']) ** 2) / left_frag['mgc_right_var'])
+    def eval_overlap(sl: int, sr: int, ov: int) -> float:
+        lb = left_border[sl:sl + ov]
+        rb = right_border[sr:sr + ov]
+        seam_lr = rb - lb
+        dist_lr = float(np.mean(((seam_lr - left_frag['mgc_right_mean']) ** 2) / left_frag['mgc_right_var']))
+        seam_rl = lb - rb
+        dist_rl = float(np.mean(((seam_rl - right_frag['mgc_left_mean']) ** 2) / right_frag['mgc_left_var']))
+        return dist_lr + dist_rl
 
-    # direction 2: right -> left seam jump normalized by right_frag's left-border variance
-    seam_grad_rl = left_border - right_border
-    dist_rl = np.sum(((seam_grad_rl - right_frag['mgc_left_mean']) ** 2) / right_frag['mgc_left_var'])
-
-    return float(dist_lr + dist_rl)
-
+    best_score, best_dy = _best_vertical_shift_score(
+        len(left_border), len(right_border), eval_overlap, max_offset=max_vertical_offset
+    )
+    return (best_score, best_dy) if return_offset else best_score
 
 def normalize_scores_ratio(raw_matrix: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     """
@@ -531,27 +601,48 @@ def normalize_scores_ratio(raw_matrix: np.ndarray, eps: float = 1e-6) -> np.ndar
 # ====================================
 
 def combine_horizontal_strips(
-    images_to_combine: list[np.ndarray],
+    strips_to_combine: list[dict],
+    score_function: Callable[..., float | tuple[float, int]],
 ) -> tuple[np.ndarray, list[ImageFragment]]:
-    """Combines unrotated vertical strips left-to-right and records their positions."""
-    if not images_to_combine:
-        raise ValueError("images_to_combine cannot be empty.")
+    """
+    Combines vertical strips left-to-right on a transparent canvas, placing each
+    strip at the vertical offset that minimized its seam score with its neighbor.
+    """
+    if not strips_to_combine:
+        raise ValueError("strips_to_combine cannot be empty.")
 
+    # Compute cumulative y-positions from pairwise best vertical offsets
+    y_positions = [0]
+    for prev_frag, curr_frag in zip(strips_to_combine, strips_to_combine[1:]):
+        _, dy = score_function(prev_frag, curr_frag, return_offset=True)
+        y_positions.append(y_positions[-1] + dy)
+
+    # Shift all y-positions so the topmost strip starts at y = 0
+    min_y = min(y_positions)
+    y_positions = [y - min_y for y in y_positions]
+
+    images = [s['cropped_data'] for s in strips_to_combine]
+    total_w = sum(img.shape[1] for img in images)
+    total_h = max(y + img.shape[0] for y, img in zip(y_positions, images))
+    channels = images[0].shape[2]
+
+    reconstructed_image = np.zeros((total_h, total_w, channels), dtype=images[0].dtype)
     reconstructed_fragments: list[ImageFragment] = []
     current_x = 0
 
-    for cropped_data in images_to_combine:
+    for img, y in zip(images, y_positions):
+        h, w = img.shape[:2]
+        reconstructed_image[y:y + h, current_x:current_x + w] = img
         reconstructed_fragments.append(
             ImageFragment(
-                data=cropped_data,
+                data=img,
                 original_x=current_x,
-                original_y=0,
+                original_y=y,
                 rotation=0.0,
             )
         )
-        current_x += cropped_data.shape[1]
+        current_x += w
 
-    reconstructed_image = np.hstack(images_to_combine)
     return reconstructed_image, reconstructed_fragments
 
 # ====================
@@ -567,7 +658,7 @@ def _build_blocks_and_scores(
 ) -> tuple[dict[int, dict], dict[tuple[int, int], float], int]:
     n = len(processed_fragments)
     blocks = {
-        i: {**frag, 'strips': frag.get('strips', [frag['cropped_data']])}
+        i: {**frag, 'strips': frag.get('strips', [frag])}
         for i, frag in enumerate(processed_fragments)
     }
 
@@ -590,6 +681,12 @@ def _build_blocks_and_scores(
 
     return blocks, scores, n
 
+def _hstack_pad_height(img1: np.ndarray, img2: np.ndarray) -> np.ndarray:
+    h = max(img1.shape[0], img2.shape[0])
+    canvas = np.zeros((h, img1.shape[1] + img2.shape[1], img1.shape[2]), dtype=img1.dtype)
+    canvas[:img1.shape[0], :img1.shape[1]] = img1
+    canvas[:img2.shape[0], img1.shape[1]:] = img2
+    return canvas
 
 def _merge_block_pair(
     blocks: dict[int, dict],
@@ -602,7 +699,7 @@ def _merge_block_pair(
     right_block = blocks.pop(right_id)
 
     new_block = {
-        'cropped_data': np.hstack((left_block['cropped_data'], right_block['cropped_data'])),
+        'cropped_data': _hstack_pad_height(left_block['cropped_data'], right_block['cropped_data']),
         'strips': left_block['strips'] + right_block['strips'],
         'left_chain': left_block['left_chain'],
         'right_chain': right_block['right_chain'],
@@ -707,7 +804,7 @@ def reconstruct_append_from_side(
         else:
             assembled.insert(0, best_candidate)
 
-    return combine_horizontal_strips(_unpack_strips(assembled))
+    return combine_horizontal_strips(_unpack_strips(assembled), score_function=score_function)
 
 
 def reconstruct_append_from_both_sides(
@@ -720,7 +817,7 @@ def reconstruct_append_from_both_sides(
     assembled_left, assembled_right = extract_both_side_anchors(unmatched)
 
     if not assembled_right:
-        return combine_horizontal_strips(_unpack_strips(assembled_left))
+        return combine_horizontal_strips(_unpack_strips(assembled_left), score_function=score_function)
 
     while unmatched:
         best_key = (True, float('inf'))
@@ -765,7 +862,7 @@ def reconstruct_append_from_both_sides(
         else:
             assembled_right.insert(0, best_candidate)
 
-    return combine_horizontal_strips(_unpack_strips(assembled_left + assembled_right))
+    return combine_horizontal_strips(_unpack_strips(assembled_left + assembled_right), score_function=score_function)
 
 
 def reconstruct_best_matches_recursively(
@@ -807,7 +904,7 @@ def reconstruct_best_matches_recursively(
 
     remaining_blocks = list(blocks.values())
     if len(remaining_blocks) == 1:
-        return combine_horizontal_strips(remaining_blocks[0]['strips'])
+        return combine_horizontal_strips(remaining_blocks[0]['strips'], score_function=score_function)
     else:
         # return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
         return reconstruct_append_from_side(
@@ -846,8 +943,8 @@ def reconstruct_atsp_ortools(
     
     n = len(active_fragments)
     if n == 1:
-        strips = active_fragments[0].get('strips', [active_fragments[0]['cropped_data']])
-        return combine_horizontal_strips(strips)
+        strips = active_fragments[0].get('strips', [active_fragments[0]])
+        return combine_horizontal_strips(strips, score_function=score_function)
 
     # Node n is the dummy node representing the open ends of the image
     dummy_idx = n
@@ -861,7 +958,9 @@ def reconstruct_atsp_ortools(
                 raw_matrix[i, j] = score_function(active_fragments[i], active_fragments[j])
 
     # optional ratio normalization (scale by 1000 to preserve float precision in int64)
-    score_matrix = normalize_scores_ratio(raw_matrix) * 1000.0 if ratio_normalization else raw_matrix
+    score_matrix = (
+        normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
+    ) * 1000.0
 
     # build integer cost matrix for OR-Tools (OR-Tools requires int costs)
     cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
@@ -942,15 +1041,15 @@ def reconstruct_atsp_ortools(
             order.append(node)
         index = solution.Value(routing.NextVar(index))
 
-    images_to_combine = []
+    strips_to_combine = []
     for i in order:
         block = active_fragments[i]
         if 'strips' in block:
-            images_to_combine.extend(block['strips'])
+            strips_to_combine.extend(block['strips'])
         else:
-            images_to_combine.append(block['cropped_data'])
-
-    return combine_horizontal_strips(images_to_combine)
+            strips_to_combine.append(block)
+    
+    return combine_horizontal_strips(strips_to_combine, score_function=score_function)
 
 
 # ====================================
@@ -971,11 +1070,15 @@ def run_pairwise(
     variance_threshold: float = 10.0,
     ratio_normalization: bool = False,
     use_best_buddies: bool = False,
+    max_height_diff: int = 10,
+    max_vertical_offset: int = 5,
     stop_callback=None,
 ):
-    processed_fragments = process_fragments(fragments, mgc_cols=mgc_cols)
+    processed_fragments = process_fragments(
+        fragments, mgc_cols=mgc_cols, max_height_diff=max_height_diff
+    )
     if not processed_fragments:
-        return None
+        return None, []
     if stop_callback is not None and stop_callback():
         return None, []
 
@@ -1028,18 +1131,18 @@ def run_pairwise(
     match scoring_function:
         case "compare edge pixels":
             score_function = partial(
-                score_compare_edge_pixels, blur_weight=blur_fraction, norm=scoring_norm
+                score_compare_edge_pixels, blur_weight=blur_fraction, norm=scoring_norm, max_vertical_offset=max_vertical_offset
             )
         case "linear gradient extrapolation":
             score_function = partial(
-                score_linear_gradient_extrapolation, blur_weight=blur_fraction, norm=scoring_norm
+                score_linear_gradient_extrapolation, blur_weight=blur_fraction, norm=scoring_norm, max_vertical_offset=max_vertical_offset
             )
         case "mahalanobis gradient compatibility":
-            score_function = score_mahalanobis_gradient_compatibility
+            score_function = partial(score_mahalanobis_gradient_compatibility, max_vertical_offset=max_vertical_offset)
         case _:
             print(f"Unknown scoring function '{scoring_function}'. Defaulting to exact match.")
             score_function = partial(
-                score_compare_edge_pixels, blur_weight=0.0, norm=scoring_norm
+                score_compare_edge_pixels, blur_weight=0.0, norm=scoring_norm, max_vertical_offset=max_vertical_offset
             )
 
     reconstructed_image, reconstructed_fragments = reconstruction_function(
