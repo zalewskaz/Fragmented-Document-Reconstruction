@@ -840,6 +840,8 @@ class MainWindow(ctk.CTk):
         total = len(paths)
         stop_callback = self.stop_event.is_set
 
+        self.start_progress(f"Reconstructing ({method})")
+
         def work():
             saved_count = 0
             failed = []
@@ -851,7 +853,14 @@ class MainWindow(ctk.CTk):
                     stopped = True
                     break
 
-                self.messages.put(("status", f"Reconstructing {index}/{total}: {path.name}"))
+                detail = f"image {index}/{total}"
+                done_before = (index - 1) / total
+
+                def image_progress(progress, step=""):
+                    # the progress of one image is a part of the progress of the whole folder
+                    self.update_progress(done_before + progress / total, f"{detail}, {step}" if step else detail)
+
+                image_progress(0.0)
 
                 try:
                     image = read_image(path)
@@ -863,7 +872,7 @@ class MainWindow(ctk.CTk):
                         raise ValueError("no fragments were found")
 
                     reconstructed, _ = self.reconstruct(fragments, method, params, source_background(image), image,
-                                                        stop_callback)
+                                                        stop_callback, image_progress)
                     raise_if_stopped(stop_callback)
                     if reconstructed is None:
                         raise ValueError("the method returned no image")
