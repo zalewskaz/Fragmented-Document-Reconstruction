@@ -889,6 +889,14 @@ class TestRunPairwise:
         assert np.array_equal(reconstructed, doc)
         assert len(out_frags) == 4
 
+    def test_atsp_ends_at_once_after_stop(self):
+        _, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
+        )
+        frags = wrap_strips_as_fragments(strips, pad_left=2, pad_right=2, order=[3, 1, 0, 2])
+
+        assert pm.run_pairwise(frags, matching_algorithm="atsp", stop_callback=lambda: True) == (None, [])
+
     def test_unknown_algorithm_and_scoring_fall_back_gracefully(self, capsys):
         doc, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10

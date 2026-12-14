@@ -714,7 +714,8 @@ def _score_alignment_candidate(
 def compute_rigid_alignment(
     f1: ProcessedFragment,
     f2: ProcessedFragment,
-    quadruple: tuple[int, int, int, int]
+    quadruple: tuple[int, int, int, int],
+    stop_callback=None,
 ) -> tuple[np.ndarray, float]:
     """
     Computes the 2x3 strict rigid transformation matrix aligning f2 onto f1:
@@ -765,6 +766,8 @@ def compute_rigid_alignment(
     if t_norm > 1e-6 and (f1.has_text_lines or f2.has_text_lines):
         u_tan = tangent / t_norm
         for ds in range(-max_slide, max_slide + 1, step_slide):
+            if stop_callback is not None and stop_callback():
+                break
             if ds == 0:
                 continue
             M_shifted = M_base.copy()
@@ -846,7 +849,8 @@ def find_longest_common_boundary(
     min_common_len: float = 25.0,
     allow_blank_borders: bool = False,
     top_k: int = 24,
-    pbar: tqdm | None = None
+    pbar: tqdm | None = None,
+    stop_callback=None,
 ) -> tuple[float, np.ndarray | None]:
     """
     Finds the best curved/salient common boundary between f1 and f2 using Partial EMD
@@ -882,6 +886,9 @@ def find_longest_common_boundary(
     coarse_step = max(2, min(n1, n2) // 60)
 
     for j1_seed, j2_seed in seeds:
+        # after Stop the result is thrown away anyway, so the pair just gets no match
+        if stop_callback is not None and stop_callback():
+            return 0.0, None
         j1 = (j1_seed - init_win // 2) % n1
         j2 = (j2_seed - init_win // 2) % n2
         k1, k2 = init_win, init_win
@@ -919,7 +926,7 @@ def find_longest_common_boundary(
                 curve_strength = float(np.mean(np.abs(c1)) + np.mean(np.abs(c2)))
 
                 if allow_blank_borders or salient_ratio >= 0.40:
-                    M_cand, align_score = compute_rigid_alignment(f1, f2, (q_j1, q_k1, q_j2, q_k2))
+                    M_cand, align_score = compute_rigid_alignment(f1, f2, (q_j1, q_k1, q_j2, q_k2), stop_callback)
                     if align_score > 0.0:
                         curve_bonus = 1.0 + min(2.5, curve_strength * 5.0)
                         effective_score = align_score * (0.25 + 0.75 * salient_ratio) * curve_bonus
@@ -1381,6 +1388,7 @@ def run_emd(
                     allow_blank_borders=allow_blank_borders,
                     top_k=seeds_per_pair,
                     pbar=pbar,
+                    stop_callback=stop_callback,
                 ),
                 pbar=pbar,
                 stop_callback=stop_callback,

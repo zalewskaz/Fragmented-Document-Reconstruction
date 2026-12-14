@@ -629,6 +629,7 @@ class MainWindow(ctk.CTk):
         """
         self.stop_event.set()
         self.sidebar.stop_button.configure(state="disabled")  # pressing it again wouldn't change anything
+        self.stop_progress()  # otherwise the progress would keep writing over "Stopping..." in the status bar
 
         # usually it stops in a fraction of a second - "Stopping..." is shown only if it takes longer,
         # so it doesn't just flash before "Stopped."
@@ -713,8 +714,8 @@ class MainWindow(ctk.CTk):
         """
         Puts the extracted fragments together with the selected method and shows the result.
 
-        The computations run in the worker thread. Only the rectangles method can be interrupted by Stop at once -
-        the others run to the end and then their result is discarded.
+        The computations run in the worker thread. Every method checks Stop while it works and ends early;
+        its result is then discarded.
         """
         if not ProjectSession.extracted_fragments:
             messagebox.showwarning("No Fragments", "Extract the fragments first (Show fragment borders).")
@@ -746,7 +747,7 @@ class MainWindow(ctk.CTk):
                     image, fragments_in_reconstructed = run_evolution_cluster(fragments, progress_callback=progress_callback,
                         stop_callback=stop_callback, **active_params)
                 case ReconstructingMethod.PAIRWISE:
-                    image, fragments_in_reconstructed = run_pairwise(fragments, **active_params)
+                    image, fragments_in_reconstructed = run_pairwise(fragments, stop_callback=stop_callback, **active_params)
                 case ReconstructingMethod.RECTANGLES:
                     device = default_device()
                     if self.edge_model is None:
