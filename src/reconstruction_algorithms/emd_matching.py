@@ -25,6 +25,25 @@ class ProcessedFragment:
     has_text_lines: bool        # True if fragment has clear directional text rows
     is_bidirectional: bool      # True if page mixes horizontal & vertical text regions
 
+class _ProgressBridge:
+    """Forwards `pbar.update(step)` calls to both tqdm (when enabled) and `progress_callback`."""
+
+    def __init__(self, pbar: tqdm, start_frac: float, end_frac: float, progress_callback=None):
+        self._pbar = pbar
+        self._start = start_frac
+        self._end = end_frac
+        self._cb = progress_callback
+        self.n = 0
+        self.total = max(1, int(pbar.total or 1))
+
+    def update(self, step: int = 1) -> None:
+        self.n += step
+        self._pbar.update(step)
+        if self._cb is not None:
+            ratio = min(1.0, self.n / self.total)
+            overall = self._start + (self._end - self._start) * ratio
+            self._cb(overall, "Matching curved seams...")
+
 
 def _extract_ink_map(bgra: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """
@@ -1175,7 +1194,8 @@ def merge_two_pieces(
 def _greedy_assembly_pass(
     pieces: list[CompositePiece],
     pair_matcher_fn,
-    pbar: tqdm | None = None
+    pbar: tqdm | None = None,
+    stop_callback=None,
 ) -> list[CompositePiece]:
     """Runs a greedy pairwise assembly pass using `pair_matcher_fn(proc1, proc2) -> (score, M)`."""
     n = len(pieces)
@@ -1187,11 +1207,15 @@ def _greedy_assembly_pass(
 
     for i in range(n):
         for j in range(i + 1, n):
+            if stop_callback is not None and stop_callback():
+                return pieces
             score, M = pair_matcher_fn(pieces[i].proc, pieces[j].proc, pbar=pbar)
             sim_matrix[i, j] = sim_matrix[j, i] = score
             transforms[(i, j)] = M
 
     while len(pieces) > 1:
+        if stop_callback is not None and stop_callback():
+            return pieces
         upper_tri = np.triu(sim_matrix, k=1)
         max_idx = np.argmax(upper_tri)
         i, j = np.unravel_index(max_idx, sim_matrix.shape)
@@ -1218,6 +1242,8 @@ def _greedy_assembly_pass(
 
         merged_idx = new_n - 1
         for new_r in range(len(old_indices)):
+            if stop_callback is not None and stop_callback():
+                return pieces
             score_new, M_new = pair_matcher_fn(remaining_pieces[new_r].proc, merged_piece.proc, pbar=pbar)
             new_sim[new_r, merged_idx] = new_sim[merged_idx, new_r] = score_new
             new_transforms[(new_r, merged_idx)] = M_new
@@ -1291,14 +1317,12 @@ def run_emd(
     allow_blank_borders: bool = False,
     force_attach_orphans: bool = True,
     seeds_per_pair: int = 24,
-) -> tuple[np.ndarray, list[ImageFragment]]:
-    """
-    Main entry point: assembles all BGRA ImageFragments into a single unified reconstruction
-    tailored for text documents using:
-      Pass 1: Liu et al. (2008) multiscale curvature + Partial EMD + 24px 1D text-row tangential lock.
-      Pass 2: Straight interior text-cut matching + 24px 1D text-row lock.
-      Pass 3: Text-orientation-aware sliding ICP fallback for remaining unattached scraps.
-    """
+    progress_callback=None,
+    stop_callback=None,
+) -> tuple[np.ndarray | None, list[ImageFragment]]:
+    def stopped() -> bool:
+        return stop_callback is not None and stop_callback()
+
     mode = cut_mode.lower().strip()
     if mode not in ("auto", "curved", "straight"):
         raise ValueError(f"Unknown cut_mode: {cut_mode!r}. Expected 'auto', 'curved', or 'straight'.")
@@ -1308,6 +1332,8 @@ def run_emd(
         return np.zeros((400, 400, 3), dtype=np.uint8), []
     if len(fragments_list) == 1:
         single = fragments_list[0]
+        if progress_callback is not None:
+            progress_callback(1.0, "Done")
         return _bgra_to_bgr_with_bg(single.data), [
             ImageFragment(
                 data=single.data,
@@ -1318,21 +1344,31 @@ def run_emd(
         ]
 
     identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
-    pieces = [
-        CompositePiece(
-            image_bgra=frag.data.copy(),
-            proc=preprocess_fragment(frag, is_composite=False),
-            members=[(frag, identity.copy())]
+    pieces: list[CompositePiece] = []
+    total_frags = len(fragments_list)
+
+    for idx, frag in enumerate(fragments_list):
+        if stopped():
+            return None, []
+        if progress_callback is not None:
+            progress_callback(0.10 * (idx / total_frags), f"Preprocessing {idx + 1}/{total_frags}")
+        pieces.append(
+            CompositePiece(
+                image_bgra=frag.data.copy(),
+                proc=preprocess_fragment(frag, is_composite=False),
+                members=[(frag, identity.copy())],
+            )
         )
-        for frag in fragments_list
-    ]
 
     n = len(pieces)
     run_curved = mode in ("auto", "curved")
     run_straight = mode in ("auto", "straight")
     total_steps = ((n - 1) ** 2) * seeds_per_pair if run_curved else 1
+    pass1_end = 0.85 if run_straight else 0.95
 
-    with tqdm(total=total_steps, desc="Reconstructing (EMD)") as pbar:
+    with tqdm(total=total_steps, desc="Reconstructing (EMD)", disable=(progress_callback is not None)) as raw_pbar:
+        pbar = _ProgressBridge(raw_pbar, start_frac=0.10, end_frac=pass1_end, progress_callback=progress_callback)
+
         # Pass 1: Curved & salient cuts via Partial EMD + 1D text-row tangential lock
         if run_curved:
             pieces = _greedy_assembly_pass(
@@ -1347,20 +1383,44 @@ def run_emd(
                     pbar=pbar,
                 ),
                 pbar=pbar,
+                stop_callback=stop_callback,
             )
+            if stopped():
+                return None, []
 
         # Pass 2: Straight interior cuts crossing printed text
         if run_straight and len(pieces) > 1:
+            m = len(pieces)
+            pass2_pairs = max(1, (m - 1) ** 2)
+            pass2_done = [0]
+
+            def _straight_matcher(p1, p2, pbar=None):
+                res = _find_best_straight_text_match(p1, p2)
+                pass2_done[0] += 1
+                if progress_callback is not None:
+                    frac = min(1.0, pass2_done[0] / pass2_pairs)
+                    progress_callback(0.85 + 0.10 * frac, "Matching straight text cuts...")
+                return res
+
+            if progress_callback is not None:
+                progress_callback(0.85, "Matching straight text cuts...")
             pieces = _greedy_assembly_pass(
                 pieces,
-                lambda p1, p2, pbar=None: _find_best_straight_text_match(p1, p2),
+                _straight_matcher,
                 pbar=None,
+                stop_callback=stop_callback,
             )
+            if stopped():
+                return None, []
 
         # Pass 3: Force-attach any remaining pieces or keep only the largest assembled component
         if len(pieces) > 1:
+            if progress_callback is not None:
+                progress_callback(0.95, "Attaching remaining pieces...")
             if force_attach_orphans:
                 while len(pieces) > 1:
+                    if stopped():
+                        return None, []
                     pieces.sort(key=lambda p: len(p.proc.points), reverse=True)
                     main_piece = pieces[0]
                     orphan_piece = pieces[1]
@@ -1373,8 +1433,15 @@ def run_emd(
         if pbar.n < pbar.total:
             pbar.update(pbar.total - pbar.n)
 
+    if progress_callback is not None:
+        progress_callback(0.99, "Rendering result...")
+
     reconstructed_img = _bgra_to_bgr_with_bg(pieces[0].image_bgra)
     reconstructed_fragments = _build_reconstructed_fragments(fragments_list, pieces[0])
+
+    if progress_callback is not None:
+        progress_callback(1.0, "Done")
+
     return reconstructed_img, reconstructed_fragments
 
 def _bgra_to_bgr_with_bg(

@@ -1,8 +1,9 @@
 from pathlib import Path
 import queue
 import threading
-import tkinter as tk
+import time
 from tkinter import filedialog, messagebox
+from tkinter import ttk
 import customtkinter as ctk
 from PIL import Image
 import cv2
@@ -127,8 +128,13 @@ class MainWindow(ctk.CTk):
     def setup_content_area(self):
         """Initializes the central viewing area for image previews and final results."""
 
-        self.content_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.content_frame.grid(row=1, column=0, sticky="nsew", padx=20, pady=20)
+        self.left_column_frame = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        self.left_column_frame.grid(row=1, column=0, sticky="nsew")
+        self.left_column_frame.grid_rowconfigure(0, weight=1)
+        self.left_column_frame.grid_columnconfigure(0, weight=1)
+
+        self.content_frame = ctk.CTkFrame(self.left_column_frame, fg_color="transparent")
+        self.content_frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
 
         self.content_frame.grid_rowconfigure(0, weight=1)
         self.content_frame.grid_columnconfigure(0, weight=1)
@@ -144,10 +150,97 @@ class MainWindow(ctk.CTk):
     def setup_status_bar(self):
         """Sets up the lower status bar for displaying temporary info messages."""
 
-        self.status_frame = ctk.CTkFrame(self, height=28, corner_radius=0, fg_color=("#2b2b2b", "#1f1f1f"))
+        self.status_frame = ctk.CTkFrame(self.left_column_frame, height=28, corner_radius=0, fg_color=("#2b2b2b", "#1f1f1f"))
         self.status_frame.pack_propagate(False)
         self.status_label = ctk.CTkLabel(self.status_frame, text="", anchor="w", font=ctk.CTkFont(size=12))
         self.status_label.pack(side="left", fill="x", expand=True, padx=20, pady=2)
+
+        self._progress_active = False
+        self._progress_start_time = 0.0
+        self._progress_prefix = ""
+        self._latest_progress: tuple[float | None, str] = (None, "")
+        self._last_progress_val = 0.0
+        self._last_progress_time = 0.0
+        self._ema_rate: float | None = None
+        self._base_eta_s: float | None = None
+
+    def start_progress(self, prefix: str = "Reconstructing"):
+        """Shows the bottom status bar with live percentage and smoothed ETA."""
+        now = time.perf_counter()
+        self._progress_active = True
+        self._progress_start_time = now
+        self._progress_prefix = prefix
+        self._latest_progress = (None, "")
+        self._last_progress_val = 0.0
+        self._last_progress_time = now
+        self._ema_rate = None
+        self._base_eta_s = None
+
+        self.set_status(f"{prefix}...", auto_hide=False)
+        self._poll_progress()
+
+    def update_progress(self, progress: float | None, detail: str = ""):
+        """Thread-safe progress update called from background worker threads."""
+        self._latest_progress = (progress, detail)
+
+    def _poll_progress(self):
+        """Periodically updates the status label with percentage and smoothed ETA."""
+        if not self._progress_active:
+            return
+
+        now = time.perf_counter()
+        progress, detail = self._latest_progress
+        elapsed = now - self._progress_start_time
+
+        if progress is None:
+            msg = f"{self._progress_prefix}..."
+            if detail:
+                msg += f" ({detail})"
+            msg += f" • {int(elapsed)}s"
+            self.status_label.configure(text=msg)
+        else:
+            clamped = max(0.0, min(1.0, float(progress)))
+
+            # Update EMA speed whenever progress advances (similar to tqdm)
+            dp = clamped - self._last_progress_val
+            dt = now - self._last_progress_time
+            if dp > 1e-5 and dt > 1e-3:
+                inst_rate = dp / dt
+                if self._ema_rate is None:
+                    self._ema_rate = inst_rate
+                else:
+                    alpha = 0.25
+                    self._ema_rate = alpha * inst_rate + (1.0 - alpha) * self._ema_rate
+
+                self._last_progress_val = clamped
+                self._last_progress_time = now
+
+                if self._ema_rate > 1e-6 and clamped < 1.0:
+                    self._base_eta_s = (1.0 - clamped) / self._ema_rate
+                else:
+                    self._base_eta_s = 0.0
+
+            pct = int(round(clamped * 100))
+            parts = [f"{self._progress_prefix}: {pct}%"]
+            if detail:
+                parts.append(f"({detail})")
+
+            if self._base_eta_s is not None and 0.02 <= clamped < 1.0 and elapsed >= 0.8:
+                since_last_tick = now - self._last_progress_time
+                eta_s = max(1.0, self._base_eta_s - 0.8 * since_last_tick)
+                if eta_s >= 60:
+                    eta_str = f"{int(eta_s // 60)}m {int(eta_s % 60)}s"
+                else:
+                    eta_str = f"{int(round(eta_s))}s"
+                parts.append(f"• ~{eta_str} left")
+
+            self.status_label.configure(text=" ".join(parts))
+
+        self.after(60, self._poll_progress)
+
+    def stop_progress(self):
+        """Stops the progress polling loop."""
+        self._progress_active = False
 
     def set_status(self, text: str, auto_hide: bool = True):
         """
@@ -157,37 +250,32 @@ class MainWindow(ctk.CTk):
             text (str): The message to display.
             auto_hide (bool, optional): If True, hides the message after a set delay 
                 (STATUS_HIDE_AFTER_MS). If False, persists until overwritten. Defaults to True.
-        """
-        
+        """      
         start_height = self.status_frame.cget("height") if self.status_frame.winfo_manager() else 0
 
         self.status_label.configure(text=text)
         self.status_frame.configure(height=start_height)
         self.status_frame.place(relx=0, rely=1, anchor="sw", relwidth=1)
         self.status_frame.lift()  # make sure it's drawn above the other widgets
-        self.show_status(text, start_height)
+        self.show_status(start_height)
 
         if auto_hide:
             # self.after(ms, function) is a Tkinter widget method; it calls the function after ms milliseconds 
             self.after(STATUS_HIDE_AFTER_MS, lambda: self.hide_status(text))
 
-    def show_status(self, text: str, height: int):
+    def show_status(self, height: int):
         """Animates the appearance of the status bar."""
         
-        # stop if a newer message has replaced this one 
-        if self.status_label.cget("text") != text:
-            return
-
-        height = min(height + 2, 28)
+        height = min(height + 4, 28)
         self.status_frame.configure(height=height)
         if height < 28:
-            self.after(15, self.show_status, text, height)
+            self.after(15, self.show_status, height)
 
     def hide_status(self, text: str, height: int = 28):
         """Animates the disappearance of the status bar."""
         
         # hide the bar only if no newer message has replaced this one in the meantime
-        if self.status_label.cget("text") != text:
+        if self._progress_active or self.status_label.cget("text") != text:
             return
 
         if height <= 0:
@@ -195,7 +283,7 @@ class MainWindow(ctk.CTk):
             return
 
         self.status_frame.configure(height=height)
-        self.after(15, self.hide_status, text, height - 2)
+        self.after(15, self.hide_status, text, height - 4)
 
     def switch_view(self, view_name: str):
         """Switches the UI context between different application modules."""
@@ -407,6 +495,7 @@ class MainWindow(ctk.CTk):
             elif kind == "image":
                 self.render_image_on_ui(value)
             elif kind == "done":
+                self.stop_progress()
                 self.set_busy(False)
                 # Stop was pressed, but the work ended before it noticed - don't leave "Stopping..." in the status bar
                 if self.stop_event.is_set():
@@ -415,11 +504,13 @@ class MainWindow(ctk.CTk):
                 return
             elif kind == "stopped":
                 # nothing to show - the screen keeps what it showed before
+                self.stop_progress()
                 self.set_busy(False)
                 self.set_status(stopped_message)
                 return
             elif kind == "error":
                 self.set_busy(False)
+                self.stop_progress()
                 # Stop was pressed, but an error ended the work first - don't leave "Stopping..." in the status bar
                 if self.stop_event.is_set():
                     self.set_status("Stopped.")
@@ -635,6 +726,9 @@ class MainWindow(ctk.CTk):
         params = self.sidebar.get_reconstruct_parameters()
         background = source_background(ProjectSession.original_image)
         stop_callback = self.stop_event.is_set
+        progress_callback = self.update_progress
+
+        self.start_progress(f"Reconstructing ({method})")
 
         def work():
             active_method = method
@@ -646,9 +740,11 @@ class MainWindow(ctk.CTk):
 
             match active_method:
                 case ReconstructingMethod.EMD:
-                    image, fragments_in_reconstructed = run_emd(fragments, **active_params)
+                    image, fragments_in_reconstructed = run_emd(fragments, progress_callback=progress_callback,
+                        stop_callback=stop_callback, **active_params)
                 case ReconstructingMethod.EVOLUTION:
-                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, **active_params)
+                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, progress_callback=progress_callback,
+                        stop_callback=stop_callback, **active_params)
                 case ReconstructingMethod.PAIRWISE:
                     image, fragments_in_reconstructed = run_pairwise(fragments, **active_params)
                 case ReconstructingMethod.RECTANGLES:
@@ -665,6 +761,7 @@ class MainWindow(ctk.CTk):
             return image, fragments_in_reconstructed
 
         def on_done(result):
+            self.stop_progress()
             image, fragments_in_reconstructed = result
             ProjectSession.reconstructed_image = image
             ProjectSession.fragments_in_reconstructed = fragments_in_reconstructed
