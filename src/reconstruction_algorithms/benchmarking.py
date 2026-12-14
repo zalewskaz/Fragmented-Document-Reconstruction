@@ -27,13 +27,19 @@ from models import (
     SplittingMethod,
 )
 from processing import extract_fragments, get_fragment_contours
-from reconstruction_algorithms import emd_matching, run_evolution_cluster, run_pairwise
+from reconstruction_algorithms import run_emd, run_evolution_cluster, run_pairwise, run_rectangles
 from src.processing import mask_generator, image_splitter
 from utils import read_image
+from src.reconstruction_algorithms.nn_models import default_device, load_edge_model
+from src.ui.main_window import EDGE_WEIGHTS_PATH
 
 from scipy.optimize import linear_sum_assignment
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 from rapidfuzz.distance import Levenshtein
+
+from dataclasses import dataclass
+from reconstruction_algorithms.auto import Shape, get_shape
+from scipy.spatial import cKDTree
 
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
@@ -52,7 +58,7 @@ def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray
     compactness = (4.0 * np.pi * area) / max(perim * perim, 1.0)
 
     moments = cv2.moments(mask)
-    hu = cv2.HuMoments(moments).ravel()
+    hu = cv2.HuMoments(moments).ravel()[:2]
     hu_log = -np.sign(hu) * np.log10(np.maximum(np.abs(hu), 1e-12))
 
     # Appearance descriptors: BGR mean/std + normalized 16-bin grayscale histogram inside mask
@@ -182,7 +188,7 @@ def location_and_rotation(
         return {
             "loc_err_px": float("inf"),
             "rot_err_deg": float("inf"),
-            "combined_score": float("inf"),
+            "loc_rot_score": float("inf"),
         }
 
     total_loc_err = 0.0
@@ -208,7 +214,7 @@ def location_and_rotation(
     return {
         "loc_err_px": total_loc_err / n,
         "rot_err_deg": total_rot_err / n,
-        "combined_score": total_combined / n,
+        "loc_rot_score": total_combined / n,
     }
 
 
@@ -229,14 +235,14 @@ def full_location_and_rotation(
         return {
             "loc_err_px": float("inf"),
             "rot_err_deg": float("inf"),
-            "combined_score": float("inf"),
+            "loc_rot_score": float("inf"),
         }
 
     rec_id_to_idx = {id(frag): idx for idx, frag in enumerate(reconstructed_fragments)}
     best_breakdown = {
         "loc_err_px": float("inf"),
         "rot_err_deg": float("inf"),
-        "combined_score": float("inf"),
+        "loc_rot_score": float("inf"),
     }
 
     for orig_anchor, rec_anchor in base_pairs:
@@ -251,7 +257,7 @@ def full_location_and_rotation(
         breakdown = location_and_rotation(
             aligned_pairs, w_loc=w_loc, w_rot=w_rot, max_loc_error=max_loc_error
         )
-        if breakdown["combined_score"] < best_breakdown["combined_score"]:
+        if breakdown["loc_rot_score"] < best_breakdown["loc_rot_score"]:
             best_breakdown = breakdown
 
     return best_breakdown
@@ -342,87 +348,127 @@ def _format_params(params: dict[str, Any] | None) -> str:
         return "default"
     return ", ".join(f"{k}={v}" for k, v in params.items())
 
+@dataclass
+class PreparedBenchmarkCase:
+    image_path: Path
+    image: np.ndarray
+    splitting_method: SplittingMethod
+    splitting_params: dict[str, Any]
+    rotation_option: str
+    extraction_method: ExtractionMethod
+    seed: int
+    original_fragments: list[ImageFragment]
+    extracted_fragments: list[ImageFragment]
+    detected_shape: Shape
+    extract_time_s: float
 
-def run_single_benchmark(
+
+def prepare_benchmark_case(
     image_path: Path,
     splitting_method: SplittingMethod,
     splitting_params: dict[str, Any],
-    extraction_method: ExtractionMethod,
-    reconstruct_name: str,
-    reconstruct_fn: Callable[..., tuple[np.ndarray, list[ImageFragment]]],
-    reconstruct_params: dict[str, Any] | None = None,
+    extraction_method: ExtractionMethod = ExtractionMethod.FLOOD_FILL,
     edge_pixel_option: str = EdgePixelAttributionOption.DISAPPEAR.value,
     rotation_option: str = RotationOption.NO_ROTATION.value,
     seed: int = 42,
-    w_loc: float = 1.0,
-    w_rot: float = 2.0,
-) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
-    """Runs a full cut -> scatter -> extract -> reconstruct benchmark and returns a flat metric row."""
+) -> PreparedBenchmarkCase:
+    """Cuts, scatters, extracts fragments once and detects their global shape."""
     random.seed(seed)
     np.random.seed(seed)
 
-    reconstruct_params = reconstruct_params or {}
     image = read_image(image_path)
     height, width = image.shape[:2]
 
-    # Cut and scatter fragments
     result_mask = mask_generator.generate_mask(splitting_method, height, width, **splitting_params)
     original_fragments, pieces_on_background = image_splitter.fragment_image(
         image, result_mask, edge_pixel_option, rotation_option
     )
 
-    # Extract fragments
     t_ext_start = time.perf_counter()
     extraction_mask, _ = get_fragment_contours(pieces_on_background, extraction_method)
     extracted_fragments = extract_fragments(pieces_on_background, extraction_mask)
     extract_time_s = time.perf_counter() - t_ext_start
 
-    # Reconstruct document
+    detected_shape = get_shape(extracted_fragments)
+
+    return PreparedBenchmarkCase(
+        image_path=image_path,
+        image=image,
+        splitting_method=splitting_method,
+        splitting_params=splitting_params,
+        rotation_option=rotation_option,
+        extraction_method=extraction_method,
+        seed=seed,
+        original_fragments=original_fragments,
+        extracted_fragments=extracted_fragments,
+        detected_shape=detected_shape,
+        extract_time_s=extract_time_s,
+    )
+
+
+def evaluate_reconstruction(
+    case: PreparedBenchmarkCase,
+    reconstruct_name: str,
+    reconstruct_fn: Callable[..., tuple[np.ndarray, list[ImageFragment]]],
+    reconstruct_params: dict[str, Any] | None = None,
+    w_loc: float = 1.0,
+    w_rot: float = 2.0,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    """Runs a single reconstruction algorithm on a prepared case and computes metrics."""
+    random.seed(case.seed)
+    np.random.seed(case.seed)
+
+    reconstruct_params = reconstruct_params or {}
+    height, width = case.image.shape[:2]
+
     t_rec_start = time.perf_counter()
-    reconstructed_image, reconstructed_fragments = reconstruct_fn(extracted_fragments, **reconstruct_params)
+    reconstructed_image, reconstructed_fragments = reconstruct_fn(
+        list(case.extracted_fragments), **reconstruct_params
+    )
     reconstruct_time_s = time.perf_counter() - t_rec_start
 
-    # Evaluate metrics
-    # Cap location error at half the page diagonal (~maximum meaningful shift within a page)
     max_loc_err = 0.5 * math.hypot(width, height)
     pose_metrics = full_location_and_rotation(
-        original_fragments,
+        case.original_fragments,
         reconstructed_fragments,
         w_loc=w_loc,
         w_rot=w_rot,
         max_loc_error=max_loc_err,
     )
     ocr_metrics = ocr_edit_distance_metric(
-        image,
+        case.image,
         reconstructed_image,
-        orig_cache_key=image_path,
+        orig_cache_key=case.image_path,
     )
 
-    n_orig = len(original_fragments)
-    n_ext = len(extracted_fragments)
+    n_orig = len(case.original_fragments)
+    n_ext = len(case.extracted_fragments)
     frag_ratio = (n_ext / n_orig) if n_orig > 0 else 0.0
 
     row_dict = {
-        "doc_id": image_path.stem,
-        "seed": seed,
-        "splitting": f"{splitting_method.value} ({_format_params(splitting_params)})",
-        "rotation_opt": rotation_option,
-        "extraction": extraction_method.value,
+        "doc_id": case.image_path.stem,
+        "split_method": case.splitting_method.value,
+        "split_params": _format_params(case.splitting_params),
+        "detected_shape": case.detected_shape.value,
+        "rotation_opt": case.rotation_option,
         "reconstruct": reconstruct_name,
         "rec_params": _format_params(reconstruct_params),
         "orig_frags": n_orig,
         "ext_frags": n_ext,
         "frag_ratio": round(frag_ratio, 3),
-        "extract_time": round(extract_time_s, 2),
+        "extract_time": round(case.extract_time_s, 2),
         "reconstruct_time": round(reconstruct_time_s, 2),
         "loc_err_px": round(pose_metrics["loc_err_px"], 2),
         "rot_err_deg": round(pose_metrics["rot_err_deg"], 2),
-        "combined_score": round(pose_metrics["combined_score"], 2),
+        "loc_rot_score": round(pose_metrics["loc_rot_score"], 2),
         "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
         "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
     }
 
     ocr_debug = {
+        "doc_id": case.image_path.stem,
+        "split_method": case.splitting_method.value,
+        "detected_shape": case.detected_shape.value,
         "reconstruct": reconstruct_name,
         "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
         "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
@@ -431,7 +477,6 @@ def run_single_benchmark(
     }
 
     return row_dict, reconstructed_image, ocr_debug
-
 
 def format_results_table(rows: list[dict[str, Any]]) -> str:
     """Formats a list of benchmark result dicts into a clean Markdown/ASCII table."""
@@ -476,17 +521,13 @@ def save_ocr_debug(ocr_logs: list[dict[str, Any]], out_path: Path) -> None:
         return
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, mode="w", encoding="utf-8") as f:
-        f.write("=== ORIGINAL OCR TEXT ===\n")
-        f.write(f"(length: {len(ocr_logs[0]['orig_text'])})\n")
-        f.write(ocr_logs[0]["orig_text"] + "\n\n")
-
         for log in ocr_logs:
             f.write(
-                f"=== {log['reconstruct']} | "
-                f"edit_dist={log['ocr_edit_dist']} | cer={log['ocr_cer']} | "
-                f"length={len(log['rec_text'])} ===\n"
+                f"=== {log['doc_id']} | {log['split_method']} ({log['detected_shape']}) | "
+                f"{log['reconstruct']} | edit_dist={log['ocr_edit_dist']} | cer={log['ocr_cer']} ===\n"
             )
-            f.write(log["rec_text"] + "\n\n")
+            f.write(f"[ORIG ({len(log['orig_text'])})]: {log['orig_text']}\n")
+            f.write(f"[REC  ({len(log['rec_text'])})]: {log['rec_text']}\n\n")
 
 
 def save_results_csv(rows: list[dict[str, Any]], csv_path: Path) -> None:
@@ -499,14 +540,157 @@ def save_results_csv(rows: list[dict[str, Any]], csv_path: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
+def render_benchmark_preview(image: np.ndarray, row: dict[str, Any]) -> np.ndarray:
+    if image.ndim == 2:
+        bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    elif image.shape[2] == 4:
+        bgr = image[:, :, :3].copy()
+    else:
+        bgr = image.copy()
+
+    h, w = bgr.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+
+    line_1 = (
+        f"Doc: {row['doc_id']} | Split: {row['split_method']} ({row['detected_shape']}) | "
+        f"Method: {row['reconstruct']}"
+    )
+    line_2 = (
+        f"Loc err: {row['loc_err_px']} px | Rot err: {row['rot_err_deg']} deg | "
+        f"Score: {row['loc_rot_score']} | Time: {row['reconstruct_time']}s"
+    )
+    line_3 = f"OCR CER: {row['ocr_cer']} (dist: {row['ocr_edit_dist']})"
+
+    lines = [line_1, line_2, line_3]
+
+    font_scale = max(0.38, min(0.85, w / 1650.0))
+    thickness = max(1, int(round(font_scale * 1.6)))
+    x_pad = max(10, int(14 * font_scale))
+    max_text_w = max(50, w - 2 * x_pad)
+
+    longest_w = max(cv2.getTextSize(line, font, font_scale, thickness)[0][0] for line in lines)
+    if longest_w > max_text_w:
+        font_scale = max(0.3, font_scale * (max_text_w / longest_w))
+        thickness = max(1, int(round(font_scale * 1.6)))
+        x_pad = max(8, int(14 * font_scale))
+
+    line_step = max(16, int(34 * font_scale))
+    banner_h = line_step * 3 + max(12, int(22 * font_scale))
+    y_start = max(14, int(30 * font_scale))
+
+    canvas = cv2.copyMakeBorder(
+        bgr, banner_h, 0, 0, 0, cv2.BORDER_CONSTANT, value=(28, 28, 28)
+    )
+
+    colors = [(255, 255, 255), (130, 230, 170), (130, 200, 255)]
+    for i, (line, color) in enumerate(zip(lines, colors)):
+        cv2.putText(
+            canvas,
+            line,
+            (x_pad, y_start + i * line_step),
+            font,
+            font_scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+
+    return canvas
+
+def show_benchmark_viewer(previews: list[tuple[str, np.ndarray]]) -> None:
+    if not previews:
+        return
+
+    win_name = "Benchmark Viewer"
+    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win_name, 850, 1050)
+
+    idx = 0
+    total = len(previews)
+    while True:
+        title, img = previews[idx]
+        cv2.setWindowTitle(
+            win_name, f"[{idx + 1}/{total}] {title}  (Space/D: next | A/P: back | Q/ESC: close)"
+        )
+        cv2.imshow(win_name, img)
+
+        key = cv2.waitKey(0) & 0xFF
+        if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if key in (ord("a"), ord("A"), ord("p"), ord("P")):
+            idx = max(0, idx - 1)
+        elif key in (ord(" "), ord("d"), ord("D")):
+            idx = min(total - 1, idx + 1)
+
+    cv2.destroyAllWindows()
+
 
 if __name__ == "__main__":
     # TODO: add more documents and scenarios
-    doc_path = DATA_DIR / "full_docs" / "0000009966.tif"
+    docs_dir = DATA_DIR / "full_docs"
+    doc_paths = sorted(docs_dir.glob("*.tif"))[:1] # + png
 
-    scenarios = [
+    device = default_device()
+    if not EDGE_WEIGHTS_PATH.is_file():
+        raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
+    edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+
+    ALL_SHAPES = {Shape.STRIPS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
+
+    SHOW_PREVIEW = True
+
+    splitting_scenarios = [
+        # {
+        #     "splitting_method": SplittingMethod.EVEN_VERTICAL,
+        #     "splitting_params": {"strips_vertical_n": 8},
+        #     "rotation_option": RotationOption.NO_ROTATION.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.EVEN_HORIZONTAL,
+        #     "splitting_params": {"strips_horizontal_n": 5},
+        #     "rotation_option": RotationOption.NO_ROTATION.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.EVEN_RECTANGLES,
+        #     "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 3},
+        #     "rotation_option": RotationOption.ROTATION_90DEG.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
+        #     "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
+        #     "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.VORONOI_POLYGONS,
+        #     "splitting_params": {"points_n": 10},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        # },
+        {
+            "splitting_method": SplittingMethod.VORONOI_POLYGONS,
+            "splitting_params": {"points_n": 5},
+            "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        },
+        # {
+        #     "splitting_method": SplittingMethod.BEZIER_CURVES,
+        #     "splitting_params": {"lines_n": 3, "points_k": 2},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        # },
+        # {
+        #     "splitting_method": SplittingMethod.BEZIER_CURVES,
+        #     "splitting_params": {"lines_n": 2, "points_k": 1},
+        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
+        # },
+    ]
+
+    reconstruct_scenarios = [
         {
             "reconstruct_name": "Pairwise MGC+ATSP",
+            "supported_shapes": {Shape.STRIPS},
             "reconstruct_fn": run_pairwise,
             "reconstruct_params": {"matching_algorithm": "atsp", 
                                     "scoring_function": "mahalanobis gradient compatibility", 
@@ -517,6 +701,7 @@ if __name__ == "__main__":
         },
         {
             "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
+            "supported_shapes": {Shape.STRIPS},
             "reconstruct_fn": run_pairwise,
             "reconstruct_params": {"matching_algorithm": "greedy recursive", 
                                     "scoring_function": "compare edge pixels", 
@@ -526,53 +711,269 @@ if __name__ == "__main__":
                                     "ratio_normalization": False,
                                     "use_best_buddies": False,}
         },
-        # {
-        #     "reconstruct_name": "Partial EMD",
-        #     "reconstruct_fn": emd_matching.run_emd,
-        #     "reconstruct_params": {"cut_mode": "auto"},
-        # },
-        # {
-        #     "reconstruct_name": "Evolutionary GA",
-        #     "reconstruct_fn": run_evolution_cluster,
-        #     "reconstruct_params": {"generations": 300, 
-        #                            "pop_size": 150},
-        # },
+        {
+            "reconstruct_name": "Neural Network",
+            "supported_shapes": {Shape.STRIPS, Shape.RECTANGLES},
+            "reconstruct_fn": run_rectangles,
+            "reconstruct_params": {"model": edge_model}
+        },
+        {
+            "reconstruct_name": "Partial EMD (default)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "auto",
+                "seeds_per_pair": 24,
+                "eps_ratio": 0.028,
+                "min_common_len": 25.0,
+                "allow_blank_borders": False,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Partial EMD (fast)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "auto",
+                "seeds_per_pair": 8,
+                "eps_ratio": 0.028,
+                "min_common_len": 25.0,
+                "allow_blank_borders": False,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Partial EMD (high tolerance)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "auto",
+                "seeds_per_pair": 36,
+                "eps_ratio": 0.045,
+                "min_common_len": 20.0,
+                "allow_blank_borders": False,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Partial EMD (strict + blank borders)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "auto",
+                "seeds_per_pair": 24,
+                "eps_ratio": 0.018,
+                "min_common_len": 35.0,
+                "allow_blank_borders": True,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Partial EMD (straight only)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "straight",
+                "seeds_per_pair": 24,
+                "eps_ratio": 0.028,
+                "min_common_len": 25.0,
+                "allow_blank_borders": False,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Partial EMD (curved only)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_emd,
+            "reconstruct_params": {
+                "cut_mode": "curved",
+                "seeds_per_pair": 24,
+                "eps_ratio": 0.028,
+                "min_common_len": 25.0,
+                "allow_blank_borders": False,
+                "force_attach_orphans": True,
+            },
+        },
+        {
+            "reconstruct_name": "Evolutionary GA (default)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_evolution_cluster,
+            "reconstruct_params": {
+                "funkhouser": False,
+                "generations": 300,
+                "pop_size": 150,
+                "scale_factor": 4.0,
+                "step_px": 16,
+                "min_edge_len": 50.0,
+                "crossover_prob": 0.8,
+                "mutation_prob": 0.25,
+                "k": 3,
+                "max_jaccard": 0.85,
+                "epsilon": 0.012,
+                "w_overlap": 1200.0,
+                "w_out": 2500.0,
+                "w_compact": 2.5,
+                "w_edge_len": 60.0,
+                "w_color_diff": 1.5,
+                "w_cycle": 6000.0,
+                "w_ink_match": 300.0,
+            },
+        },
+        {
+            "reconstruct_name": "Evolutionary GA (Funkhouser pre-matching)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_evolution_cluster,
+            "reconstruct_params": {
+                "funkhouser": True,
+                "top_k": 5,
+                "generations": 300,
+                "pop_size": 150,
+                "scale_factor": 4.0,
+                "step_px": 16,
+                "min_edge_len": 50.0,
+                "crossover_prob": 0.8,
+                "mutation_prob": 0.25,
+                "k": 3,
+                "max_jaccard": 0.85,
+                "epsilon": 0.012,
+                "w_overlap": 1200.0,
+                "w_out": 2500.0,
+                "w_compact": 2.5,
+                "w_edge_len": 60.0,
+                "w_color_diff": 1.5,
+                "w_cycle": 6000.0,
+                "w_ink_match": 300.0,
+            },
+        },
+        {
+            "reconstruct_name": "Evolutionary GA (Fast)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_evolution_cluster,
+            "reconstruct_params": {
+                "funkhouser": True,
+                "top_k": 4,
+                "generations": 150,
+                "pop_size": 80,
+                "scale_factor": 5.0,
+                "step_px": 24,
+                "min_edge_len": 50.0,
+                "crossover_prob": 0.85,
+                "mutation_prob": 0.3,
+                "k": 3,
+                "max_jaccard": 0.85,
+                "epsilon": 0.015,
+                "w_overlap": 1500.0,
+                "w_out": 3000.0,
+                "w_compact": 3.0,
+                "w_edge_len": 75.0,
+                "w_color_diff": 1.5,
+                "w_cycle": 6000.0,
+                "w_ink_match": 350.0,
+            },
+        },
+        {
+            "reconstruct_name": "Evolutionary GA (high precision)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_evolution_cluster,
+            "reconstruct_params": {
+                "funkhouser": False,
+                "generations": 450,
+                "pop_size": 220,
+                "scale_factor": 2.5,
+                "step_px": 10,
+                "min_edge_len": 25.0,
+                "crossover_prob": 0.8,
+                "mutation_prob": 0.25,
+                "k": 3,
+                "max_jaccard": 0.80,
+                "epsilon": 0.008,
+                "w_overlap": 600.0,
+                "w_out": 1200.0,
+                "w_compact": 1.5,
+                "w_edge_len": 45.0,
+                "w_color_diff": 1.2,
+                "w_cycle": 6500.0,
+                "w_ink_match": 250.0,
+            },
+        },
+        {
+            "reconstruct_name": "Evolutionary GA (text & compactness focused)",
+            "supported_shapes": ALL_SHAPES,
+            "reconstruct_fn": run_evolution_cluster,
+            "reconstruct_params": {
+                "funkhouser": True,
+                "top_k": 6,
+                "generations": 350,
+                "pop_size": 160,
+                "scale_factor": 3.5,
+                "step_px": 14,
+                "min_edge_len": 40.0,
+                "crossover_prob": 0.75,
+                "mutation_prob": 0.35,
+                "k": 4,
+                "max_jaccard": 0.75,
+                "epsilon": 0.012,
+                "w_overlap": 1400.0,
+                "w_out": 2800.0,
+                "w_compact": 4.5,
+                "w_edge_len": 50.0,
+                "w_color_diff": 2.0,
+                "w_cycle": 8000.0,
+                "w_ink_match": 550.0,
+            },
+        },
     ]
 
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = RESULTS_DIR / f"benchmark_{timestamp}"
+    images_out_dir = run_dir / "images"
+    images_out_dir.mkdir(parents=True, exist_ok=True)
+
     results: list[dict[str, Any]] = []
-    result_images = []
     ocr_logs: list[dict[str, Any]] = []
-    for cfg in scenarios:
-        row, result_image, ocr_debug = run_single_benchmark(
-            image_path=doc_path,
-            splitting_method=SplittingMethod.EVEN_VERTICAL,
-            splitting_params={"strips_vertical_n": 10},
-            extraction_method=ExtractionMethod.FLOOD_FILL,
-            reconstruct_name=cfg["reconstruct_name"],
-            reconstruct_fn=cfg["reconstruct_fn"],
-            reconstruct_params=cfg["reconstruct_params"],
-            edge_pixel_option=EdgePixelAttributionOption.DISAPPEAR.value,
-            rotation_option=RotationOption.NO_ROTATION.value,
-            seed=42,
-        )
-        results.append(row)
-        ocr_logs.append(ocr_debug)
+    result_previews: list[tuple[str, np.ndarray]] = []
 
-        label = f"Algorithm {cfg["reconstruct_name"]} | Score: {row["combined_score"]}"
-        result_images.append((label, result_image))
+    for doc_path in doc_paths:
+        for split_cfg in splitting_scenarios:
+            case = prepare_benchmark_case(
+                image_path=doc_path,
+                splitting_method=split_cfg["splitting_method"],
+                splitting_params=split_cfg["splitting_params"],
+                extraction_method=ExtractionMethod.FLOOD_FILL,
+                edge_pixel_option=EdgePixelAttributionOption.DISAPPEAR.value,
+                rotation_option=split_cfg["rotation_option"],
+                seed=42,
+            )
 
-    # Display images
-    cv2.namedWindow("Test Viewer", cv2.WINDOW_NORMAL) 
-    cv2.resizeWindow("Test Viewer", 800, 1000)
-    
-    for label, image in result_images:
-        cv2.setWindowTitle("Test Viewer", label)
-        cv2.imshow("Test Viewer", image)
-        cv2.waitKey(0) # wait indefinitely for a keystroke
-    
-    cv2.destroyAllWindows() # close the window once a key is pressed
+            for rec_cfg in reconstruct_scenarios:
+                if case.detected_shape not in rec_cfg["supported_shapes"]:
+                    continue
+
+                try:
+                    row, result_image, ocr_debug = evaluate_reconstruction(
+                        case=case,
+                        reconstruct_name=rec_cfg["reconstruct_name"],
+                        reconstruct_fn=rec_cfg["reconstruct_fn"],
+                        reconstruct_params=rec_cfg["reconstruct_params"],
+                    )
+                    results.append(row)
+                    ocr_logs.append(ocr_debug)
+
+                    preview_img = render_benchmark_preview(result_image, row)
+                    title = f"{doc_path.stem} | {case.splitting_method.value} | {rec_cfg['reconstruct_name']}"
+                    result_previews.append((title, preview_img))
+
+                    safe_rec = rec_cfg["reconstruct_name"].replace(" ", "_").replace("+", "_")
+                    out_img_name = f"{doc_path.stem}__{case.splitting_method.name}__{safe_rec}.png"
+                    cv2.imwrite(str(images_out_dir / out_img_name), result_image)
+                except Exception as exc:
+                    print(f"  [ERROR] {rec_cfg['reconstruct_name']}: {exc}")
 
     print("\n" + format_results_table(results))
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    # save_ocr_debug(ocr_logs, RESULTS_DIR / f"ocr_debug_{timestamp}.txt")
-    # save_results_csv(results, RESULTS_DIR / f"benchmark_results_{timestamp}.csv")
+    # save_ocr_debug(ocr_logs, run_dir / f"ocr_debug_{timestamp}.txt")
+    save_results_csv(results, run_dir / f"benchmark_results_{timestamp}.csv")
+
+    if SHOW_PREVIEW:
+        show_benchmark_viewer(result_previews)
