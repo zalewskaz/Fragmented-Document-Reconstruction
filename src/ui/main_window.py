@@ -76,6 +76,9 @@ class MainWindow(ctk.CTk):
 
         self.loaded_image_path = None
         self.loaded_image_paths = []  # images to process: just one for a single file, all of them when a folder was picked
+        # the images saved by the last batch of module 1 - module 2 takes them instead of the loaded ones
+        self.cut_image_paths = []
+        self.source_image_paths = []  # the images module 1 cut, given back to it when it's switched to again
         self.save_location_path = None
         self.current_image_display = None
         self.mask_settings = None
@@ -292,16 +295,30 @@ class MainWindow(ctk.CTk):
             self.sidebar = None
 
         if view_name == "Module 1: Cutter":
+            if self.source_image_paths:
+                # module 1 goes on with the images it cut, not with its own results
+                self.loaded_image_paths = self.source_image_paths
+                self.loaded_image_path = self.loaded_image_paths[0]
+                self.source_image_paths = []
             self.sidebar = SidebarFrameModule1(master=self, cmd_preview_split=self.preview_split_action, cmd_run=self.run_action_splitting, cmd_save=self.save_action_module_1, cmd_stop=self.stop_action, warning_callback=self.show_warning, stop_callback=self.stop_event.is_set)
             self.sidebar.grid(row=1, column=1, sticky="nsew")
         elif view_name == "Module 2: Assembler":
             self.sidebar = SidebarFrameModule2(master=self, cmd_run_extract=self.run_action_extract, cmd_straighten=self.straighten_action, cmd_run_reconstruct=self.run_action_reconstructing, cmd_save=self.save_action_module_2, cmd_stop=self.stop_action)
             self.sidebar.grid(row=1, column=1, sticky="nsew")
+            if self.cut_image_paths:
+                # after a batch of module 1, module 2 puts together the images it just saved
+                self.source_image_paths = self.loaded_image_paths
+                self.loaded_image_paths = self.cut_image_paths
+                self.loaded_image_path = self.cut_image_paths[-1]  # the last one is on the screen
             if ProjectSession.pieces_on_background is not None:
                 ProjectSession.original_image = ProjectSession.pieces_on_background
                 self.render_image_on_ui(ProjectSession.original_image)    
         else:
             pass
+
+        if self.sidebar is not None:
+            # a folder loaded in one module is still loaded in the other one
+            self.sidebar.set_batch_mode(len(self.loaded_image_paths) > 1)
 
 
     def handle_menu_action(self, choice: str):
@@ -329,6 +346,7 @@ class MainWindow(ctk.CTk):
                 if file_path:
                     valid_paths = get_valid_paths(file_path)
                     if valid_paths:
+                        self.cut_image_paths, self.source_image_paths = [], []
                         self.loaded_image_paths = valid_paths
                         self.loaded_image_path = valid_paths[0]
                         opencv_image = read_image(self.loaded_image_path)
@@ -345,6 +363,7 @@ class MainWindow(ctk.CTk):
                 if folder_path:
                     valid_paths = sorted(get_valid_paths(folder_path))
                     if valid_paths:
+                        self.cut_image_paths, self.source_image_paths = [], []
                         self.loaded_image_paths = valid_paths
                         self.loaded_image_path = valid_paths[0]
                         opencv_image = read_image(self.loaded_image_path)
@@ -714,52 +733,42 @@ class MainWindow(ctk.CTk):
         """
         Puts the extracted fragments together with the selected method and shows the result.
 
+        In batch mode (a folder is loaded), it triggers `run_reconstruct_batch` instead, which extracts,
+        reconstructs and saves every image of the folder.
         The computations run in the worker thread. Every method checks Stop while it works and ends early;
         its result is then discarded.
         """
+        method = self.sidebar.get_reconstruction_method()
+        params = self.sidebar.get_reconstruct_parameters()
+
+        if len(self.loaded_image_paths) > 1:
+            if not self.ensure_save_location():
+                messagebox.showwarning(
+                    "Directory Not Selected",
+                    "No save directory was selected, so nothing was processed or saved.",
+                )
+                return
+            self.run_reconstruct_batch(method, params, self.sidebar.get_extraction_method())
+            return
+
         if not ProjectSession.extracted_fragments:
             messagebox.showwarning("No Fragments", "Extract the fragments first (Show fragment borders).")
             return
 
         # read everything from the UI before starting the worker thread
         fragments = list(ProjectSession.extracted_fragments)
-        method = self.sidebar.get_reconstruction_method()
-        params = self.sidebar.get_reconstruct_parameters()
         background = source_background(ProjectSession.original_image)
+        pieces_on_background = ProjectSession.pieces_on_background
         stop_callback = self.stop_event.is_set
         progress_callback = self.update_progress
 
         self.start_progress(f"Reconstructing ({method})")
 
         def work():
-            active_method = method
-            active_params = params
-
-            if active_method == ReconstructingMethod.AUTO:
-                active_method = choose_reconstruction_method(fragments)
-                active_params = {}
-
-            match active_method:
-                case ReconstructingMethod.EMD:
-                    image, fragments_in_reconstructed = run_emd(fragments, progress_callback=progress_callback,
-                        stop_callback=stop_callback, **active_params)
-                case ReconstructingMethod.EVOLUTION:
-                    image, fragments_in_reconstructed = run_evolution_cluster(fragments, progress_callback=progress_callback,
-                        stop_callback=stop_callback, **active_params)
-                case ReconstructingMethod.PAIRWISE:
-                    image, fragments_in_reconstructed = run_pairwise(fragments, stop_callback=stop_callback, **active_params)
-                case ReconstructingMethod.RECTANGLES:
-                    device = default_device()
-                    if self.edge_model is None:
-                        if not EDGE_WEIGHTS_PATH.is_file():
-                            raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
-                        self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
-                    image, fragments_in_reconstructed = run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
-                                           stop_callback=stop_callback, **active_params)
-                case _:
-                    image, fragments_in_reconstructed = ProjectSession.pieces_on_background, ProjectSession.extracted_fragments
+            result = self.reconstruct(fragments, method, params, background, pieces_on_background,
+                                      stop_callback, progress_callback)
             raise_if_stopped(stop_callback)
-            return image, fragments_in_reconstructed
+            return result
 
         def on_done(result):
             self.stop_progress()
@@ -769,6 +778,134 @@ class MainWindow(ctk.CTk):
             self.render_image_on_ui(image)
             self.sidebar.set_save_enabled(True)
             self.set_status(f"Reconstructed with {method}.")
+
+        self.run_in_background(work, on_done)
+
+    def reconstruct(self, fragments: list[ImageFragment], method: str, params: dict, background,
+                    pieces_on_background: np.ndarray | None, stop_callback, progress_callback=None):
+        """
+        Puts the fragments together with the given method; run in the worker thread.
+
+        Args:
+            fragments (list[ImageFragment]): The extracted fragments.
+            method (str): The selected ReconstructingMethod value; AUTO picks one from the shape of the fragments.
+            params (dict): The parameters of the method read from the sidebar.
+            background: The background colour of the source image, used by the rectangles method.
+            pieces_on_background (np.ndarray | None): Shown unchanged when the method is unknown.
+            stop_callback (callable): Function returning True if the user pressed Stop.
+            progress_callback (callable, optional): Function getting the progress of the methods that report it.
+
+        Returns:
+            tuple[np.ndarray, list[ImageFragment]]: The reconstructed image and the fragments in it.
+        """
+        if method == ReconstructingMethod.AUTO:
+            method = choose_reconstruction_method(fragments)
+            params = {}
+
+        match method:
+            case ReconstructingMethod.EMD:
+                return run_emd(fragments, progress_callback=progress_callback, stop_callback=stop_callback, **params)
+            case ReconstructingMethod.EVOLUTION:
+                return run_evolution_cluster(fragments, progress_callback=progress_callback,
+                                             stop_callback=stop_callback, **params)
+            case ReconstructingMethod.PAIRWISE:
+                return run_pairwise(fragments, stop_callback=stop_callback, **params)
+            case ReconstructingMethod.RECTANGLES:
+                device = default_device()
+                if self.edge_model is None:
+                    if not EDGE_WEIGHTS_PATH.is_file():
+                        raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
+                    self.edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+                return run_rectangles(fragments, self.edge_model, bg_colour=background, device=device,
+                                      stop_callback=stop_callback, **params)
+            case _:
+                return pieces_on_background, fragments
+
+    def run_reconstruct_batch(self, method: str, params: dict, extraction_method: str):
+        """
+        Extracts the fragments of every loaded image, puts them together and saves the result, one by one,
+        in the worker thread.
+
+        Every image is read from disk. A failed image doesn't stop the batch - it's listed in the summary at the end.
+        After Stop, the images saved so far are kept and the image being processed is skipped.
+
+        Args:
+            method (str): The selected ReconstructingMethod value.
+            params (dict): The parameters of the method read from the sidebar.
+            extraction_method (str): The selected ExtractionMethod value.
+        """
+        # read everything from the UI before starting the worker thread
+        paths = list(self.loaded_image_paths)
+        save_dir = self.save_location_path
+        total = len(paths)
+        stop_callback = self.stop_event.is_set
+
+        self.start_progress(f"Reconstructing ({method})")
+
+        def work():
+            saved_count = 0
+            failed = []
+            stopped = False
+            last = None
+
+            for index, path in enumerate(paths, start=1):
+                if stop_callback():
+                    stopped = True
+                    break
+
+                detail = f"image {index}/{total}"
+                done_before = (index - 1) / total
+
+                def image_progress(progress, step=""):
+                    # the progress of one image is a part of the progress of the whole folder
+                    self.update_progress(done_before + progress / total, f"{detail}, {step}" if step else detail)
+
+                image_progress(0.0)
+
+                try:
+                    image = read_image(path)
+                    extraction_mask, _ = fragment_extractor.get_fragment_contours(image, extraction_method)
+                    raise_if_stopped(stop_callback)
+                    fragments = fragment_extractor.extract_fragments(image, extraction_mask)
+                    raise_if_stopped(stop_callback)
+                    if not fragments:
+                        raise ValueError("no fragments were found")
+
+                    reconstructed, _ = self.reconstruct(fragments, method, params, source_background(image), image,
+                                                        stop_callback, image_progress)
+                    raise_if_stopped(stop_callback)
+                    if reconstructed is None:
+                        raise ValueError("the method returned no image")
+                    save_image_as_png(save_dir, path, reconstructed)
+                    saved_count += 1
+                    last = (path, image, reconstructed)
+
+                    # show each result as soon as it's ready
+                    self.messages.put(("image", reconstructed))
+                except ProcessingStopped:
+                    # the image being processed is skipped, the ones saved before are kept
+                    stopped = True
+                    break
+                except Exception as e:
+                    failed.append(f"{path.name}: {e}")
+
+            return saved_count, failed, stopped, last
+
+        def on_done(result):
+            saved_count, failed, stopped, last = result
+            if last is not None:
+                self.loaded_image_path, ProjectSession.original_image, ProjectSession.reconstructed_image = last
+
+            summary = f"Saved {saved_count} of {total} images to: {save_dir}"
+            if stopped:
+                summary = "Stopped. " + summary
+            self.set_status(summary)
+
+            title = "Batch Stopped" if stopped else "Batch Finished"
+            if failed:
+                messagebox.showwarning(title + " With Errors", summary + "\n\nFailed:\n" + "\n".join(failed))
+            else:
+                messagebox.showinfo(title, summary)
 
         self.run_in_background(work, on_done)
 
@@ -833,6 +970,7 @@ class MainWindow(ctk.CTk):
             stopped = False
             mask_of_first = first_mask
             fragments = pieces_on_background = None
+            saved_paths = []
 
             for index, path in enumerate(paths, start=1):
                 if stop_callback():
@@ -857,7 +995,7 @@ class MainWindow(ctk.CTk):
                     image_fragments, image_result = image_splitter.fragment_image(image, mask, edge_pixel_option,
                                                                         rotation_option, stop_callback)
                     raise_if_stopped(stop_callback)
-                    save_image_as_png(save_dir, path, image_result)
+                    saved_paths.append(save_image_as_png(save_dir, path, image_result))
                     saved_count += 1
                     fragments, pieces_on_background = image_fragments, image_result
 
@@ -870,10 +1008,11 @@ class MainWindow(ctk.CTk):
                 except Exception as e:
                     failed.append(f"{path.name}: {e}")
 
-            return saved_count, failed, stopped, mask_of_first, fragments, pieces_on_background
+            return saved_count, failed, stopped, mask_of_first, fragments, pieces_on_background, saved_paths
 
         def on_done(result):
-            saved_count, failed, stopped, mask_of_first, fragments, pieces_on_background = result
+            saved_count, failed, stopped, mask_of_first, fragments, pieces_on_background, saved_paths = result
+            self.cut_image_paths = saved_paths
             ProjectSession.mask = mask_of_first
             self.mask_settings = (method, params)
             ProjectSession.fragments = fragments
