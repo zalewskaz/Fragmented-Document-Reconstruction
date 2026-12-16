@@ -7,7 +7,7 @@ dependencies = [
     "customtkinter>=5.2.0",
     "numpy>=1.24.0",
     "onnxruntime>=1.20",
-    "opencv-python>=4.7.0",
+    "opencv-python>=4.7.0,<4.14",
     "ortools>=9.15.6755",
     "pillow>=9.0.0",
     # fragment_orientation uses parts of rapidocr that may change in a newer version
