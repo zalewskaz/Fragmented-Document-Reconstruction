@@ -20,3 +20,5 @@ Thumbs.db
 data/archives/
 data/train_docs/
 data/final_test/
+# caches of the experiments
+experiments/*/cache/
