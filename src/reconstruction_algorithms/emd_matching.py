@@ -946,6 +946,7 @@ def find_longest_common_boundary(
     eps_ratio: float = 0.028,
     min_common_len: float = 25.0,
     allow_blank_borders: bool = False,
+    defer_straight: bool = False,
     top_k: int = 24,
     pbar: tqdm | None = None,
     stop_callback=None,
@@ -1022,6 +1023,9 @@ def find_longest_common_boundary(
 
                 salient_ratio = 0.5 * (float(np.mean(s1)) + float(np.mean(s2)))
                 curve_strength = float(np.mean(np.abs(c1)) + np.mean(np.abs(c2)))
+
+                if defer_straight and not allow_blank_borders and curve_strength < 0.04:
+                    continue
 
                 if allow_blank_borders or salient_ratio >= 0.40:
                     M_cand, align_score = compute_rigid_alignment(f1, f2, (q_j1, q_k1, q_j2, q_k2), stop_callback)
@@ -1476,6 +1480,7 @@ def run_emd(
                     eps_ratio=eps_ratio,
                     min_common_len=min_common_len,
                     allow_blank_borders=allow_blank_borders,
+                    defer_straight=(mode == "auto"),
                     top_k=seeds_per_pair,
                     pbar=pbar,
                     stop_callback=stop_callback,
