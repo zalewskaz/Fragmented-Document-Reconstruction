@@ -38,7 +38,7 @@ from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 from rapidfuzz.distance import Levenshtein
 
 from dataclasses import dataclass
-from reconstruction_algorithms.auto import Shape, get_shape
+from reconstruction_algorithms.auto import Shape, _classify_rectangular_layout, get_shape
 from scipy.spatial import cKDTree
 
 _OCR_ENGINE: RapidOCR | None = None
@@ -194,8 +194,12 @@ def location_and_rotation(
     total_loc_err = 0.0
     total_rot_err = 0.0
     total_combined = 0.0
+    total_weight = 0.0
 
     for orig_frag, rec_frag in pairs:
+        area = float(np.count_nonzero(orig_frag.data[:, :, 3] > 127))
+        weight = max(area, 1.0)
+        
         cx1, cy1 = _fragment_center(orig_frag)
         cx2, cy2 = _fragment_center(rec_frag)
         loc_err = math.hypot(cx1 - cx2, cy1 - cy2)
@@ -206,15 +210,25 @@ def location_and_rotation(
 
         rot_err = abs((orig_frag.rotation - rec_frag.rotation + 180.0) % 360.0 - 180.0)
 
-        total_loc_err += loc_err
-        total_rot_err += rot_err
-        total_combined += w_loc * loc_err + w_rot * rot_err
+        total_loc_err += weight * loc_err
+        total_rot_err += weight * rot_err
+        total_combined += weight * (w_loc * loc_err + w_rot * rot_err)
+        total_weight += weight
 
-    n = len(pairs)
+    loc_err_px = total_loc_err / total_weight
+    rot_err_deg = total_rot_err / total_weight
+    raw_score = total_combined / total_weight
+
+    if max_loc_error is not None:
+        max_possible = max(w_loc * max_loc_error + w_rot * 180.0, 1e-8)
+        score = min(1.0, raw_score / max_possible)
+    else:
+        score = raw_score
+
     return {
-        "loc_err_px": total_loc_err / n,
-        "rot_err_deg": total_rot_err / n,
-        "loc_rot_score": total_combined / n,
+        "loc_err_px": loc_err_px,
+        "rot_err_deg": rot_err_deg,
+        "loc_rot_score": score,
     }
 
 
@@ -482,6 +496,203 @@ def evaluate_reconstruction(
 
     return row_dict, reconstructed_image, ocr_debug
 
+def get_features(case) -> dict:
+    """
+    Returns the fragments' features:
+    - number of fragments
+    - size of fragments (mean, variance, std, min, max, CV)
+    - shape of fragments & rectangular layout (grid vs. segments)
+    - text and image content ratios
+    - place of the cut (whether cut borders intersect text or images)
+    - grayscale intensity statistics of the whole document and along cut edges
+    """
+    fragments = case.extracted_fragments
+    shape = case.detected_shape.value
+    n_frag = len(fragments)
+
+    if n_frag == 0:
+        return {
+            "n_frag": 0,
+            "shape": shape,
+            "rect_layout": "none",
+            "area_mean": 0.0,
+            "area_var": 0.0,
+            "area_std": 0.0,
+            "area_min": 0.0,
+            "area_max": 0.0,
+            "area_cv": 0.0,
+            "text_ratio": 0.0,
+            "image_ratio": 0.0,
+            "content_ratio": 0.0,
+            "cut_text_ratio": 0.0,
+            "cut_image_ratio": 0.0,
+            "cut_content_ratio": 0.0,
+            "frags_with_text_cut_ratio": 0.0,
+            "frags_with_image_cut_ratio": 0.0,
+            "whole_gray_mean": 0.0,
+            "whole_gray_std": 0.0,
+            "edge_gray_mean": 0.0,
+            "edge_gray_std": 0.0,
+            "edge_whole_gray_diff": 0.0,
+        }
+
+    areas: list[float] = []
+    total_area = 0.0
+    total_text_px = 0.0
+    total_image_px = 0.0
+
+    # Edge statistics
+    total_edge_px = 0.0
+    total_edge_text_px = 0.0
+    total_edge_image_px = 0.0
+    frags_with_text_cut = 0
+    frags_with_image_cut = 0
+    valid_frags = 0
+
+    # Brightness sums
+    whole_gray_sum = 0.0
+    whole_gray_sq_sum = 0.0
+    edge_gray_sum = 0.0
+    edge_gray_sq_sum = 0.0
+
+    border_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
+    for frag in fragments:
+        mask = frag.data[:, :, -1] > 127
+        area = float(np.count_nonzero(mask))
+        areas.append(area)
+
+        if area <= 0:
+            continue
+
+        valid_frags += 1
+        gray_u8 = frag.data[:, :, 0]
+        gray = gray_u8.astype(np.float64)
+
+        # Text and images inside the fragments
+        text_mask, image_mask = _classify_content_masks(gray_u8, mask)
+        total_area += area
+        total_text_px += float(np.count_nonzero(text_mask))
+        total_image_px += float(np.count_nonzero(image_mask))
+
+        # Fragment edge (4px)
+        eroded = cv2.erode(mask.astype(np.uint8), border_kernel) > 0
+        border_band = mask & (~eroded)
+        if not np.any(border_band):
+            border_band = mask
+
+        edge_px = float(np.count_nonzero(border_band))
+        edge_text_px = float(np.count_nonzero(border_band & text_mask))
+        edge_image_px = float(np.count_nonzero(border_band & image_mask))
+
+        total_edge_px += edge_px
+        total_edge_text_px += edge_text_px
+        total_edge_image_px += edge_image_px
+
+        if edge_text_px >= 5:
+            frags_with_text_cut += 1
+        if edge_image_px >= 10:
+            frags_with_image_cut += 1
+
+        # Edge and fragment brightness
+        w_gray = gray[mask]
+        whole_gray_sum += float(w_gray.sum())
+        whole_gray_sq_sum += float(np.square(w_gray).sum())
+
+        e_gray = gray[border_band]
+        edge_gray_sum += float(e_gray.sum())
+        edge_gray_sq_sum += float(np.square(e_gray).sum())
+
+    areas_arr = np.array(areas, dtype=np.float64)
+    area_mean = float(np.mean(areas_arr))
+    area_var = float(np.var(areas_arr))
+    area_std = float(np.std(areas_arr))
+    area_min = float(np.min(areas_arr))
+    area_max = float(np.max(areas_arr))
+    area_cv = (area_std / area_mean) if area_mean > 0 else 0.0
+
+    text_ratio = (total_text_px / total_area) if total_area > 0 else 0.0
+    image_ratio = (total_image_px / total_area) if total_area > 0 else 0.0
+
+    cut_text_ratio = (total_edge_text_px / total_edge_px) if total_edge_px > 0 else 0.0
+    cut_image_ratio = (total_edge_image_px / total_edge_px) if total_edge_px > 0 else 0.0
+
+    if total_area > 0:
+        whole_gray_mean = whole_gray_sum / total_area
+        whole_gray_std = float(np.sqrt(max(0.0, (whole_gray_sq_sum / total_area) - whole_gray_mean**2)))
+    else:
+        whole_gray_mean = whole_gray_std = 0.0
+
+    if total_edge_px > 0:
+        edge_gray_mean = edge_gray_sum / total_edge_px
+        edge_gray_std = float(np.sqrt(max(0.0, (edge_gray_sq_sum / total_edge_px) - edge_gray_mean**2)))
+    else:
+        edge_gray_mean = edge_gray_std = 0.0
+
+    rect_layout = _classify_rectangular_layout(fragments)
+
+    return {
+        "n_frag": n_frag,
+        "shape": shape,
+        "rect_layout": rect_layout,
+        "area_mean": area_mean,
+        "area_var": area_var,
+        "area_std": area_std,
+        "area_min": area_min,
+        "area_max": area_max,
+        "area_cv": area_cv,
+        "text_ratio": text_ratio,
+        "image_ratio": image_ratio,
+        "content_ratio": text_ratio + image_ratio,
+        "cut_text_ratio": cut_text_ratio,
+        "cut_image_ratio": cut_image_ratio,
+        "cut_content_ratio": cut_text_ratio + cut_image_ratio,
+        "frags_with_text_cut_ratio": (frags_with_text_cut / valid_frags) if valid_frags > 0 else 0.0,
+        "frags_with_image_cut_ratio": (frags_with_image_cut / valid_frags) if valid_frags > 0 else 0.0,
+        "whole_gray_mean": whole_gray_mean,
+        "whole_gray_std": whole_gray_std,
+        "edge_gray_mean": edge_gray_mean,
+        "edge_gray_std": edge_gray_std,
+        "edge_whole_gray_diff": abs(edge_gray_mean - whole_gray_mean),
+    }
+
+
+def _classify_content_masks(gray: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Returns boolean masks `(text_mask, image_mask)` for dark foreground pixels inside `mask`.
+    """
+    text_mask = np.zeros(mask.shape, dtype=bool)
+    image_mask = np.zeros(mask.shape, dtype=bool)
+
+    fg_vals = gray[mask]
+    if fg_vals.size == 0:
+        return text_mask, image_mask
+
+    paper_level = float(np.percentile(fg_vals, 85))
+    dark_mask = (mask & (gray < max(paper_level - 35.0, 40.0))).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(dark_mask, connectivity=8)
+
+    for label_id in range(1, num_labels):
+        comp_area = int(stats[label_id, cv2.CC_STAT_AREA])
+        if comp_area < 4:
+            continue
+
+        w = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        h = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+        fill_ratio = comp_area / max(w * h, 1)
+        max_dim = max(w, h)
+        min_dim = min(w, h)
+
+        comp_pixels = labels == label_id
+        is_text = max_dim <= 110 and min_dim <= 55 and fill_ratio < 0.75
+
+        if is_text:
+            text_mask[comp_pixels] = True
+        else:
+            image_mask[comp_pixels] = True
+
+    return text_mask, image_mask
+
 def format_results_table(rows: list[dict[str, Any]]) -> str:
     """Formats a list of benchmark result dicts into a clean Markdown/ASCII table."""
     if not rows:
@@ -692,215 +903,215 @@ if __name__ == "__main__":
     ]
 
     reconstruct_scenarios = [
-        {
-            "reconstruct_name": "Pairwise MGC+ATSP",
-            "supported_shapes": {Shape.STRIPS},
-            "reconstruct_fn": run_pairwise,
-            "reconstruct_params": {"matching_algorithm": "atsp", 
-                                    "scoring_function": "mahalanobis gradient compatibility", 
-                                    "use_anchor": False,
-                                    "blank_edge_protection": True,
-                                    "ratio_normalization": False,
-                                    "use_best_buddies": False,}
-        },
-        {
-            "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
-            "supported_shapes": {Shape.STRIPS},
-            "reconstruct_fn": run_pairwise,
-            "reconstruct_params": {"matching_algorithm": "greedy recursive", 
-                                    "scoring_function": "compare edge pixels", 
-                                    "blur_fraction": 0.5,
-                                    "scoring_norm": "L1",
-                                    "blank_edge_protection": True,
-                                    "ratio_normalization": False,
-                                    "use_best_buddies": False,}
-        },
-        {
-            "reconstruct_name": "Neural Network",
-            "supported_shapes": {Shape.STRIPS, Shape.RECTANGLES},
-            "reconstruct_fn": run_rectangles,
-            "reconstruct_params": {"model": edge_model}
-        },
-        {
-            "reconstruct_name": "Partial EMD (default)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "auto",
-                "seeds_per_pair": 24,
-                "eps_ratio": 0.028,
-                "min_common_len": 25.0,
-                "allow_blank_borders": False,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Partial EMD (fast)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "auto",
-                "seeds_per_pair": 8,
-                "eps_ratio": 0.028,
-                "min_common_len": 25.0,
-                "allow_blank_borders": False,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Partial EMD (high tolerance)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "auto",
-                "seeds_per_pair": 36,
-                "eps_ratio": 0.045,
-                "min_common_len": 20.0,
-                "allow_blank_borders": False,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Partial EMD (strict + blank borders)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "auto",
-                "seeds_per_pair": 24,
-                "eps_ratio": 0.018,
-                "min_common_len": 35.0,
-                "allow_blank_borders": True,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Partial EMD (straight only)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "straight",
-                "seeds_per_pair": 24,
-                "eps_ratio": 0.028,
-                "min_common_len": 25.0,
-                "allow_blank_borders": False,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Partial EMD (curved only)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_emd,
-            "reconstruct_params": {
-                "cut_mode": "curved",
-                "seeds_per_pair": 24,
-                "eps_ratio": 0.028,
-                "min_common_len": 25.0,
-                "allow_blank_borders": False,
-                "force_attach_orphans": True,
-            },
-        },
-        {
-            "reconstruct_name": "Evolutionary GA (default)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {
-                "funkhouser": False,
-                "generations": 300,
-                "pop_size": 150,
-                "scale_factor": 4.0,
-                "step_px": 16,
-                "min_edge_len": 50.0,
-                "crossover_prob": 0.8,
-                "mutation_prob": 0.25,
-                "k": 3,
-                "max_jaccard": 0.85,
-                "epsilon": 0.012,
-                "w_overlap": 1200.0,
-                "w_out": 2500.0,
-                "w_compact": 2.5,
-                "w_edge_len": 60.0,
-                "w_color_diff": 1.5,
-                "w_cycle": 6000.0,
-                "w_ink_match": 300.0,
-            },
-        },
-        {
-            "reconstruct_name": "Evolutionary GA (Funkhouser pre-matching)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {
-                "funkhouser": True,
-                "top_k": 5,
-                "generations": 300,
-                "pop_size": 150,
-                "scale_factor": 4.0,
-                "step_px": 16,
-                "min_edge_len": 50.0,
-                "crossover_prob": 0.8,
-                "mutation_prob": 0.25,
-                "k": 3,
-                "max_jaccard": 0.85,
-                "epsilon": 0.012,
-                "w_overlap": 1200.0,
-                "w_out": 2500.0,
-                "w_compact": 2.5,
-                "w_edge_len": 60.0,
-                "w_color_diff": 1.5,
-                "w_cycle": 6000.0,
-                "w_ink_match": 300.0,
-            },
-        },
-        {
-            "reconstruct_name": "Evolutionary GA (Fast)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {
-                "funkhouser": True,
-                "top_k": 4,
-                "generations": 150,
-                "pop_size": 80,
-                "scale_factor": 5.0,
-                "step_px": 24,
-                "min_edge_len": 50.0,
-                "crossover_prob": 0.85,
-                "mutation_prob": 0.3,
-                "k": 3,
-                "max_jaccard": 0.85,
-                "epsilon": 0.015,
-                "w_overlap": 1500.0,
-                "w_out": 3000.0,
-                "w_compact": 3.0,
-                "w_edge_len": 75.0,
-                "w_color_diff": 1.5,
-                "w_cycle": 6000.0,
-                "w_ink_match": 350.0,
-            },
-        },
-        {
-            "reconstruct_name": "Evolutionary GA (high precision)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {
-                "funkhouser": False,
-                "generations": 450,
-                "pop_size": 220,
-                "scale_factor": 2.5,
-                "step_px": 10,
-                "min_edge_len": 25.0,
-                "crossover_prob": 0.8,
-                "mutation_prob": 0.25,
-                "k": 3,
-                "max_jaccard": 0.80,
-                "epsilon": 0.008,
-                "w_overlap": 600.0,
-                "w_out": 1200.0,
-                "w_compact": 1.5,
-                "w_edge_len": 45.0,
-                "w_color_diff": 1.2,
-                "w_cycle": 6500.0,
-                "w_ink_match": 250.0,
-            },
-        },
+        # {
+        #     "reconstruct_name": "Pairwise MGC+ATSP",
+        #     "supported_shapes": {Shape.STRIPS},
+        #     "reconstruct_fn": run_pairwise,
+        #     "reconstruct_params": {"matching_algorithm": "atsp", 
+        #                             "scoring_function": "mahalanobis gradient compatibility", 
+        #                             "use_anchor": False,
+        #                             "blank_edge_protection": True,
+        #                             "ratio_normalization": False,
+        #                             "use_best_buddies": False,}
+        # },
+        # {
+        #     "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
+        #     "supported_shapes": {Shape.STRIPS},
+        #     "reconstruct_fn": run_pairwise,
+        #     "reconstruct_params": {"matching_algorithm": "greedy recursive", 
+        #                             "scoring_function": "compare edge pixels", 
+        #                             "blur_fraction": 0.5,
+        #                             "scoring_norm": "L1",
+        #                             "blank_edge_protection": True,
+        #                             "ratio_normalization": False,
+        #                             "use_best_buddies": False,}
+        # },
+        # {
+        #     "reconstruct_name": "Neural Network",
+        #     "supported_shapes": {Shape.STRIPS, Shape.RECTANGLES, Shape.GRID, Shape.SEGMENTS},
+        #     "reconstruct_fn": run_rectangles,
+        #     "reconstruct_params": {"model": edge_model}
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (default)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "auto",
+        #         "seeds_per_pair": 24,
+        #         "eps_ratio": 0.028,
+        #         "min_common_len": 25.0,
+        #         "allow_blank_borders": False,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (fast)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "auto",
+        #         "seeds_per_pair": 8,
+        #         "eps_ratio": 0.028,
+        #         "min_common_len": 25.0,
+        #         "allow_blank_borders": False,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (high tolerance)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "auto",
+        #         "seeds_per_pair": 36,
+        #         "eps_ratio": 0.045,
+        #         "min_common_len": 20.0,
+        #         "allow_blank_borders": False,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (strict + blank borders)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "auto",
+        #         "seeds_per_pair": 24,
+        #         "eps_ratio": 0.018,
+        #         "min_common_len": 35.0,
+        #         "allow_blank_borders": True,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (straight only)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "straight",
+        #         "seeds_per_pair": 24,
+        #         "eps_ratio": 0.028,
+        #         "min_common_len": 25.0,
+        #         "allow_blank_borders": False,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Partial EMD (curved only)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_emd,
+        #     "reconstruct_params": {
+        #         "cut_mode": "curved",
+        #         "seeds_per_pair": 24,
+        #         "eps_ratio": 0.028,
+        #         "min_common_len": 25.0,
+        #         "allow_blank_borders": False,
+        #         "force_attach_orphans": True,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Evolutionary GA (default)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_evolution_cluster,
+        #     "reconstruct_params": {
+        #         "funkhouser": False,
+        #         "generations": 300,
+        #         "pop_size": 150,
+        #         "scale_factor": 4.0,
+        #         "step_px": 16,
+        #         "min_edge_len": 50.0,
+        #         "crossover_prob": 0.8,
+        #         "mutation_prob": 0.25,
+        #         "k": 3,
+        #         "max_jaccard": 0.85,
+        #         "epsilon": 0.012,
+        #         "w_overlap": 1200.0,
+        #         "w_out": 2500.0,
+        #         "w_compact": 2.5,
+        #         "w_edge_len": 60.0,
+        #         "w_color_diff": 1.5,
+        #         "w_cycle": 6000.0,
+        #         "w_ink_match": 300.0,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Evolutionary GA (Funkhouser pre-matching)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_evolution_cluster,
+        #     "reconstruct_params": {
+        #         "funkhouser": True,
+        #         "top_k": 5,
+        #         "generations": 300,
+        #         "pop_size": 150,
+        #         "scale_factor": 4.0,
+        #         "step_px": 16,
+        #         "min_edge_len": 50.0,
+        #         "crossover_prob": 0.8,
+        #         "mutation_prob": 0.25,
+        #         "k": 3,
+        #         "max_jaccard": 0.85,
+        #         "epsilon": 0.012,
+        #         "w_overlap": 1200.0,
+        #         "w_out": 2500.0,
+        #         "w_compact": 2.5,
+        #         "w_edge_len": 60.0,
+        #         "w_color_diff": 1.5,
+        #         "w_cycle": 6000.0,
+        #         "w_ink_match": 300.0,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Evolutionary GA (Fast)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_evolution_cluster,
+        #     "reconstruct_params": {
+        #         "funkhouser": True,
+        #         "top_k": 4,
+        #         "generations": 150,
+        #         "pop_size": 80,
+        #         "scale_factor": 5.0,
+        #         "step_px": 24,
+        #         "min_edge_len": 50.0,
+        #         "crossover_prob": 0.85,
+        #         "mutation_prob": 0.3,
+        #         "k": 3,
+        #         "max_jaccard": 0.85,
+        #         "epsilon": 0.015,
+        #         "w_overlap": 1500.0,
+        #         "w_out": 3000.0,
+        #         "w_compact": 3.0,
+        #         "w_edge_len": 75.0,
+        #         "w_color_diff": 1.5,
+        #         "w_cycle": 6000.0,
+        #         "w_ink_match": 350.0,
+        #     },
+        # },
+        # {
+        #     "reconstruct_name": "Evolutionary GA (high precision)",
+        #     "supported_shapes": ALL_SHAPES,
+        #     "reconstruct_fn": run_evolution_cluster,
+        #     "reconstruct_params": {
+        #         "funkhouser": False,
+        #         "generations": 450,
+        #         "pop_size": 220,
+        #         "scale_factor": 2.5,
+        #         "step_px": 10,
+        #         "min_edge_len": 25.0,
+        #         "crossover_prob": 0.8,
+        #         "mutation_prob": 0.25,
+        #         "k": 3,
+        #         "max_jaccard": 0.80,
+        #         "epsilon": 0.008,
+        #         "w_overlap": 600.0,
+        #         "w_out": 1200.0,
+        #         "w_compact": 1.5,
+        #         "w_edge_len": 45.0,
+        #         "w_color_diff": 1.2,
+        #         "w_cycle": 6500.0,
+        #         "w_ink_match": 250.0,
+        #     },
+        # },
         {
             "reconstruct_name": "Evolutionary GA (text & compactness focused)",
             "supported_shapes": ALL_SHAPES,

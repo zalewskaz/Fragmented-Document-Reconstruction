@@ -9,10 +9,130 @@ from src.reconstruction_algorithms import run_evolution_cluster, run_emd, run_pa
 
 class Shape(str, Enum):
     STRIPS = "Strip"
+    GRID = "Grid"
+    SEGMENTS = "Segments"
     RECTANGLES = "Rectangles"
     POLYGONS = "Polygons"
     CURVES = "Curved shapes"
     UNKNOWN = "Unknown"
+
+
+def _cluster_1d(values: list[float], tol: float) -> list[tuple[float, list[int]]]:
+    """Groups 1D values within `tol` of the cluster mean; returns `(mean, indices)` sorted by count desc."""
+    if not values:
+        return []
+    indexed = sorted(enumerate(values), key=lambda x: x[1])
+    clusters: list[tuple[float, list[int]]] = []
+    cur_vals = [indexed[0][1]]
+    cur_idxs = [indexed[0][0]]
+
+    for idx, val in indexed[1:]:
+        cur_mean = sum(cur_vals) / len(cur_vals)
+        if abs(val - cur_mean) <= tol:
+            cur_vals.append(val)
+            cur_idxs.append(idx)
+        else:
+            clusters.append((sum(cur_vals) / len(cur_vals), cur_idxs))
+            cur_vals = [val]
+            cur_idxs = [idx]
+
+    clusters.append((sum(cur_vals) / len(cur_vals), cur_idxs))
+    clusters.sort(key=lambda c: len(c[1]), reverse=True)
+    return clusters
+
+
+def _classify_rectangular_layout(
+    fragments: list[ImageFragment],
+    length_tol: float = 0.04,
+) -> str:
+    """
+    Distinguishes rectangular fragment layouts into:
+    'strips', 'grid', 'segments', 'rectangles' (ambiguous/mixed), or 'non_rectangular'.
+    """
+    if not fragments:
+        return "none"
+
+    sides_list: list[tuple[float, float]] = []
+    for frag in fragments:
+        contour = largest_contour(frag)
+        if contour is None:
+            return "non_rectangular"
+        rect = cv2.minAreaRect(contour)
+        if classify_piece(contour, rect) != Shape.RECTANGLES:
+            return "non_rectangular"
+        w, h = rect[1]
+        sides_list.append((min(w, h), max(w, h)))
+
+    n = len(sides_list)
+    short_sides = [s[0] for s in sides_list]
+    long_sides = [s[1] for s in sides_list]
+
+    if n >= 3:
+        mean_len = float(np.mean(long_sides))
+        mean_width = float(np.mean(short_sides))
+        equal_lengths = (max(long_sides) - min(long_sides)) <= length_tol * mean_len
+        is_elongated = mean_width > 0 and (mean_len / mean_width) >= 3.0
+        if equal_lengths and is_elongated:
+            return "strips"
+
+    if n < 4:
+        return "rectangles"
+
+    max_dim = max(long_sides)
+    tol = max(3.5, 0.01 * max_dim)
+
+    all_sides = [s for pair in sides_list for s in pair]
+    side_clusters = _cluster_1d(all_sides, tol)
+
+    assigned_strip_w: list[float | None] = [None] * n
+    assigned_seg_h: list[float | None] = [None] * n
+
+    for c_mean, side_idxs in side_clusters:
+        if len(side_idxs) < 2:
+            break
+        frag_hits: dict[int, float] = {}
+        for s_idx in side_idxs:
+            f_idx = s_idx // 2
+            if assigned_strip_w[f_idx] is None and f_idx not in frag_hits:
+                s0, s1 = sides_list[f_idx]
+                other = s1 if abs(s0 - c_mean) <= abs(s1 - c_mean) else s0
+                frag_hits[f_idx] = other
+        if len(frag_hits) >= 2:
+            for f_idx, other_side in frag_hits.items():
+                assigned_strip_w[f_idx] = c_mean
+                assigned_seg_h[f_idx] = other_side
+
+    matched_indices = [i for i in range(n) if assigned_strip_w[i] is not None]
+    if len(matched_indices) / n >= 0.80:
+        strip_groups: dict[float, list[float]] = {}
+        for i in matched_indices:
+            w_key = assigned_strip_w[i]
+            strip_groups.setdefault(w_key, []).append(assigned_seg_h[i])
+
+        strip_sums = [sum(hs) for hs in strip_groups.values()]
+        sums_consistent = True
+        if len(strip_sums) >= 2:
+            mean_sum = float(np.mean(strip_sums))
+            sums_consistent = mean_sum > 0 and (float(np.std(strip_sums)) / mean_sum) <= 0.08
+
+        if sums_consistent:
+            seg_heights = [assigned_seg_h[i] for i in matched_indices]
+            h_clusters = _cluster_1d(seg_heights, tol)
+            repeated_h_count = sum(len(idxs) for _, idxs in h_clusters if len(idxs) >= 2)
+            row_repeat_ratio = repeated_h_count / len(seg_heights)
+
+            return "grid" if row_repeat_ratio >= 0.75 else "segments"
+
+    both_repeat = 0
+    for s0, s1 in sides_list:
+        c0 = sum(1 for a, b in sides_list if abs(a - s0) <= tol or abs(b - s0) <= tol)
+        c1 = sum(1 for a, b in sides_list if abs(a - s1) <= tol or abs(b - s1) <= tol)
+        if c0 >= 2 and c1 >= 2:
+            both_repeat += 1
+    if both_repeat / n >= 0.80:
+        return "grid"
+
+    return "rectangles"
 
 def classify_piece(
     contour: np.ndarray,
@@ -68,17 +188,12 @@ def get_shape(
         strip_lengths.append(max(w, h))
 
     if all(t == Shape.RECTANGLES for t in piece_types):
-        if len(fragments) >= 3:
-            mean_len = float(np.mean(strip_lengths))
-            mean_width = float(np.mean(strip_widths))
-
-            equal_lengths = (max(strip_lengths) - min(strip_lengths)) <= length_tol * mean_len
-            is_elongated = mean_width > 0 and (mean_len / mean_width) >= 3.0
-
-            if equal_lengths and is_elongated:
-                return Shape.STRIPS
-
-        return Shape.RECTANGLES
+        layout = _classify_rectangular_layout(fragments, length_tol=length_tol)
+        return {
+            "strips": Shape.STRIPS,
+            "grid": Shape.GRID,
+            "segments": Shape.SEGMENTS,
+        }.get(layout, Shape.RECTANGLES)
 
     curve_count = sum(1 for t in piece_types if t == Shape.CURVES)
     curve_ratio = curve_count / len(piece_types)
@@ -94,7 +209,7 @@ def choose_reconstruction_method(fragments: list[ImageFragment]) -> Reconstructi
     match shape:
         case Shape.STRIPS:
             return ReconstructingMethod.PAIRWISE
-        case Shape.RECTANGLES:
+        case Shape.RECTANGLES | Shape.GRID | Shape.SEGMENTS:
             return ReconstructingMethod.RECTANGLES
         case Shape.POLYGONS:
             return ReconstructingMethod.EVOLUTION
