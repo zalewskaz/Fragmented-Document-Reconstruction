@@ -463,6 +463,12 @@ def evaluate_reconstruction(
     n_ext = len(case.extracted_fragments)
     frag_ratio = (n_ext / n_orig) if n_orig > 0 else 0.0
 
+    features = {
+        k: (round(v, 4) if isinstance(v, float) else v)
+        for k, v in get_features(case).items()
+        if k not in {"n_frag", "shape"}
+    }
+
     row_dict = {
         "doc_id": case.image_path.stem,
         "split_method": case.splitting_method.value,
@@ -481,6 +487,7 @@ def evaluate_reconstruction(
         "loc_rot_score": round(pose_metrics["loc_rot_score"], 2),
         "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
         "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
+        **features,
     }
 
     ocr_debug = {
@@ -500,7 +507,7 @@ def get_features(case) -> dict:
     """
     Returns the fragments' features:
     - number of fragments
-    - size of fragments (mean, variance, std, min, max, CV)
+    - size of fragments (mean, std, min, max)
     - shape of fragments & rectangular layout (grid vs. segments)
     - text and image content ratios
     - place of the cut (whether cut borders intersect text or images)
@@ -516,11 +523,9 @@ def get_features(case) -> dict:
             "shape": shape,
             "rect_layout": "none",
             "area_mean": 0.0,
-            "area_var": 0.0,
             "area_std": 0.0,
             "area_min": 0.0,
             "area_max": 0.0,
-            "area_cv": 0.0,
             "text_ratio": 0.0,
             "image_ratio": 0.0,
             "content_ratio": 0.0,
@@ -605,11 +610,9 @@ def get_features(case) -> dict:
 
     areas_arr = np.array(areas, dtype=np.float64)
     area_mean = float(np.mean(areas_arr))
-    area_var = float(np.var(areas_arr))
     area_std = float(np.std(areas_arr))
     area_min = float(np.min(areas_arr))
     area_max = float(np.max(areas_arr))
-    area_cv = (area_std / area_mean) if area_mean > 0 else 0.0
 
     text_ratio = (total_text_px / total_area) if total_area > 0 else 0.0
     image_ratio = (total_image_px / total_area) if total_area > 0 else 0.0
@@ -636,11 +639,9 @@ def get_features(case) -> dict:
         "shape": shape,
         "rect_layout": rect_layout,
         "area_mean": area_mean,
-        "area_var": area_var,
         "area_std": area_std,
         "area_min": area_min,
         "area_max": area_max,
-        "area_cv": area_cv,
         "text_ratio": text_ratio,
         "image_ratio": image_ratio,
         "content_ratio": text_ratio + image_ratio,
