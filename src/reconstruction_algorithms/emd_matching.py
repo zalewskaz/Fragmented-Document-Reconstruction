@@ -82,11 +82,13 @@ def _deskew_and_orient_piece(
     ink_map = _extract_ink_map(doc_bgra, mask)
     line_angle, has_text, is_bidir = _estimate_text_line_orientation(ink_map, mask)
 
+    horizontal_locked = False
+
     if has_text and not is_bidir:
         tilt_rad = ((line_angle + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi
         tilt_deg = float(np.degrees(tilt_rad))
 
-        if abs(tilt_deg) > 0.3:
+        if abs(tilt_deg) > 1.0:
             h_old, w_old = doc_bgra.shape[:2]
             M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), tilt_deg, 1.0)
             cos_v, sin_v = abs(M_deskew[0, 0]), abs(M_deskew[0, 1])
@@ -104,6 +106,11 @@ def _deskew_and_orient_piece(
                 borderValue=(0, 0, 0, 0),
             )
             members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
+
+        applied_deg = tilt_deg if abs(tilt_deg) > 1.0 else 0.0
+        final_line_angle = (line_angle - np.radians(applied_deg)) % np.pi
+        if min(final_line_angle, np.pi - final_line_angle) < np.radians(15.0):
+            horizontal_locked = True
     else:
         doc_frag = ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0)
         straightened_list = (
@@ -134,6 +141,8 @@ def _deskew_and_orient_piece(
         return None
 
     turns = int(round(oriented_doc.rotation / 90.0)) % 4
+    if horizontal_locked and turns in (1, 3):
+        turns = 0
     if turns > 0:
         h_cur, w_cur = doc_bgra.shape[:2]
         M_rot = _rot90_affine_2x3(w_cur, h_cur, turns)
@@ -856,7 +865,7 @@ def compute_rigid_alignment(
     elif seg_curv > 0.035:
         max_slide, step_slide = 36, 4
     else:
-        max_slide, step_slide = 72, 4
+        max_slide, step_slide = 160, 2
 
     tangent = dst_pts[-1] - dst_pts[0]
     t_norm = float(np.linalg.norm(tangent))
@@ -872,7 +881,10 @@ def compute_rigid_alignment(
             M_cand = _refine_alignment_icp(
                 M_shifted, f1, f2, src_pts, dst_pts, iterations=6, max_overlap_pixels=overlap_cap
             )
-            anchor_prior = 0.80 + 0.20 * float(np.exp(-0.5 * (ds / 36.0) ** 2))
+            if seg_curv > 0.035:
+                anchor_prior = 0.80 + 0.20 * float(np.exp(-0.5 * (ds / 36.0) ** 2))
+            else:
+                anchor_prior = 1.0
             score = _score_alignment_candidate(f1, f2, M_cand) * anchor_prior
             if score > best_score:
                 best_score = score
