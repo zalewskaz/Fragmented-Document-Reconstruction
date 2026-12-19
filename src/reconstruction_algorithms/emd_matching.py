@@ -68,9 +68,9 @@ def _deskew_and_orient_piece(
     stop_callback=None,
 ) -> CompositePiece | None:
     """
-    Straightens a tilted assembled document (via `straighten_fragments` with a text-line
-    orientation fallback) and snaps its 90-degree orientation via `orient_fragment`,
-    updating all member transforms consistently.
+    Straightens a tilted assembled document using deterministic text-line structure tensors
+    first (with `straighten_fragments` as a fallback for non-text pages), then snaps its
+    90-degree orientation via `orient_fragment`.
     """
     def stopped() -> bool:
         return stop_callback is not None and stop_callback()
@@ -78,54 +78,53 @@ def _deskew_and_orient_piece(
     doc_bgra = piece.image_bgra
     members = list(piece.members)
 
-    doc_frag = ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0)
-    straightened_list = (
-        straighten_fragments([doc_frag], stop_callback)
-        if stop_callback is not None
-        else straighten_fragments([doc_frag])
-    )
-    if stopped():
-        return None
+    mask = (doc_bgra[:, :, 3] > 127).astype(np.uint8) * 255
+    ink_map = _extract_ink_map(doc_bgra, mask)
+    line_angle, has_text, is_bidir = _estimate_text_line_orientation(ink_map, mask)
 
-    straightened_doc, _ = straightened_list[0]
-    delta_deg = float(straightened_doc.rotation % 360.0)
+    if has_text and not is_bidir:
+        tilt_rad = ((line_angle + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi
+        tilt_deg = float(np.degrees(tilt_rad))
 
-    if delta_deg > 1e-3 and abs(delta_deg - 360.0) > 1e-3:
-        h_old, w_old = doc_bgra.shape[:2]
-        h_new, w_new = straightened_doc.data.shape[:2]
-        M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), delta_deg, 1.0)
-        M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
-        M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
+        if abs(tilt_deg) > 0.3:
+            h_old, w_old = doc_bgra.shape[:2]
+            M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), tilt_deg, 1.0)
+            cos_v, sin_v = abs(M_deskew[0, 0]), abs(M_deskew[0, 1])
+            w_new = int(np.ceil(h_old * sin_v + w_old * cos_v))
+            h_new = int(np.ceil(h_old * cos_v + w_old * sin_v))
+            M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
+            M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
 
-        doc_bgra = straightened_doc.data
-        members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
+            doc_bgra = cv2.warpAffine(
+                doc_bgra,
+                M_deskew,
+                (w_new, h_new),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+            members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
     else:
-        mask = (doc_bgra[:, :, 3] > 127).astype(np.uint8) * 255
-        ink_map = _extract_ink_map(doc_bgra, mask)
-        line_angle, has_text, is_bidir = _estimate_text_line_orientation(ink_map, mask)
+        doc_frag = ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0)
+        straightened_list = (
+            straighten_fragments([doc_frag], stop_callback)
+            if stop_callback is not None
+            else straighten_fragments([doc_frag])
+        )
+        if stopped():
+            return None
 
-        if has_text and not is_bidir:
-            tilt_rad = ((line_angle + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi
-            tilt_deg = float(np.degrees(tilt_rad))
+        straightened_doc, _ = straightened_list[0]
+        delta_deg = float(straightened_doc.rotation % 360.0)
+        if delta_deg > 1e-3 and abs(delta_deg - 360.0) > 1e-3:
+            h_old, w_old = doc_bgra.shape[:2]
+            h_new, w_new = straightened_doc.data.shape[:2]
+            M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), delta_deg, 1.0)
+            M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
+            M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
 
-            if abs(tilt_deg) > 0.5:
-                h_old, w_old = doc_bgra.shape[:2]
-                M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), tilt_deg, 1.0)
-                cos_v, sin_v = abs(M_deskew[0, 0]), abs(M_deskew[0, 1])
-                w_new = int(np.ceil(h_old * sin_v + w_old * cos_v))
-                h_new = int(np.ceil(h_old * cos_v + w_old * sin_v))
-                M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
-                M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
-
-                doc_bgra = cv2.warpAffine(
-                    doc_bgra,
-                    M_deskew,
-                    (w_new, h_new),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=(0, 0, 0, 0),
-                )
-                members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
+            doc_bgra = straightened_doc.data
+            members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
 
     oriented_doc, _ = orient_fragment(
         ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0),
@@ -946,7 +945,6 @@ def find_longest_common_boundary(
     eps_ratio: float = 0.028,
     min_common_len: float = 25.0,
     allow_blank_borders: bool = False,
-    defer_straight: bool = False,
     top_k: int = 24,
     pbar: tqdm | None = None,
     stop_callback=None,
@@ -1023,9 +1021,6 @@ def find_longest_common_boundary(
 
                 salient_ratio = 0.5 * (float(np.mean(s1)) + float(np.mean(s2)))
                 curve_strength = float(np.mean(np.abs(c1)) + np.mean(np.abs(c2)))
-
-                if defer_straight and not allow_blank_borders and curve_strength < 0.04:
-                    continue
 
                 if allow_blank_borders or salient_ratio >= 0.40:
                     M_cand, align_score = compute_rigid_alignment(f1, f2, (q_j1, q_k1, q_j2, q_k2), stop_callback)
@@ -1480,7 +1475,6 @@ def run_emd(
                     eps_ratio=eps_ratio,
                     min_common_len=min_common_len,
                     allow_blank_borders=allow_blank_borders,
-                    defer_straight=(mode == "auto"),
                     top_k=seeds_per_pair,
                     pbar=pbar,
                     stop_callback=stop_callback,
