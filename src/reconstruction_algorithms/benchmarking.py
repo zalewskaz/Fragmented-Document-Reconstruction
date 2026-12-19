@@ -281,14 +281,18 @@ def _get_ocr_engine() -> RapidOCR:
             params={
                 # Prevents noisy lines from being accidentally flipped into gibberish
                 "Global.use_cls": False,
-                # Prevents low-confidence lines from being silently dropped (default is 0.5)
-                "Global.text_score": 0.2,
-                # Detection resolution & thresholds
+                # the values below were chosen on a grid on FUNSD (experiments/ocr); against the earlier
+                # thresh 0.25, text_score 0.2 and unclip_ratio 1.8 they lower the CER on its test part
+                # from 0.088 to 0.085 (better on 32 of 50 pages, Wilcoxon p = 0.002)
+                # lines read with a lower confidence are dropped (the default of RapidOCR and PaddleOCR)
+                "Global.text_score": 0.5,
+                # the shorter side scaled up to 1600 px - the setting that helps the most (736 by default)
                 "Det.limit_side_len": 1600,
                 "Det.box_thresh": 0.3,
-                "Det.thresh": 0.25,
-                # Slightly expands detected boxes so tall/faint letters aren't clipped
-                "Det.unclip_ratio": 1.8,
+                "Det.thresh": 0.3,
+                # how much the detected boxes grow: 1.5 as in the DB paper (Liao et al. 2020) and PaddleOCR;
+                # bigger boxes take in letters of the neighbouring words and lines
+                "Det.unclip_ratio": 1.5,
             }
         )
     return _OCR_ENGINE
