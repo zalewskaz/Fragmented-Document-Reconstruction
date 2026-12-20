@@ -508,6 +508,7 @@ def get_features(case) -> dict:
     Returns the fragments' features:
     - number of fragments
     - size of fragments (mean, std, min, max)
+    - number of vertices (mean, std, min, max) & boundary curviness (mean, max)
     - shape of fragments & rectangular layout (grid vs. segments)
     - text and image content ratios
     - place of the cut (whether cut borders intersect text or images)
@@ -526,6 +527,12 @@ def get_features(case) -> dict:
             "area_std": 0.0,
             "area_min": 0.0,
             "area_max": 0.0,
+            "vertices_mean": 0.0,
+            "vertices_std": 0.0,
+            "vertices_min": 0.0,
+            "vertices_max": 0.0,
+            "curviness_mean": 0.0,
+            "curviness_max": 0.0,
             "text_ratio": 0.0,
             "image_ratio": 0.0,
             "content_ratio": 0.0,
@@ -542,6 +549,9 @@ def get_features(case) -> dict:
         }
 
     areas: list[float] = []
+    vertex_counts: list[float] = []
+    curviness_vals: list[float] = []
+
     total_area = 0.0
     total_text_px = 0.0
     total_image_px = 0.0
@@ -571,6 +581,10 @@ def get_features(case) -> dict:
             continue
 
         valid_frags += 1
+        n_vertices, curviness = _fragment_contour_metrics(mask)
+        vertex_counts.append(float(n_vertices))
+        curviness_vals.append(curviness)
+
         gray_u8 = frag.data[:, :, 0]
         gray = gray_u8.astype(np.float64)
 
@@ -614,6 +628,20 @@ def get_features(case) -> dict:
     area_min = float(np.min(areas_arr))
     area_max = float(np.max(areas_arr))
 
+    if vertex_counts:
+        verts_arr = np.array(vertex_counts, dtype=np.float64)
+        vertices_mean = float(np.mean(verts_arr))
+        vertices_std = float(np.std(verts_arr))
+        vertices_min = float(np.min(verts_arr))
+        vertices_max = float(np.max(verts_arr))
+
+        curv_arr = np.array(curviness_vals, dtype=np.float64)
+        curviness_mean = float(np.mean(curv_arr))
+        curviness_max = float(np.max(curv_arr))
+    else:
+        vertices_mean = vertices_std = vertices_min = vertices_max = 0.0
+        curviness_mean = curviness_max = 0.0
+
     text_ratio = (total_text_px / total_area) if total_area > 0 else 0.0
     image_ratio = (total_image_px / total_area) if total_area > 0 else 0.0
 
@@ -642,6 +670,12 @@ def get_features(case) -> dict:
         "area_std": area_std,
         "area_min": area_min,
         "area_max": area_max,
+        "vertices_mean": vertices_mean,
+        "vertices_std": vertices_std,
+        "vertices_min": vertices_min,
+        "vertices_max": vertices_max,
+        "curviness_mean": curviness_mean,
+        "curviness_max": curviness_max,
         "text_ratio": text_ratio,
         "image_ratio": image_ratio,
         "content_ratio": text_ratio + image_ratio,
@@ -656,6 +690,40 @@ def get_features(case) -> dict:
         "edge_gray_std": edge_gray_std,
         "edge_whole_gray_diff": abs(edge_gray_mean - whole_gray_mean),
     }
+
+
+def _fragment_contour_metrics(
+    mask: np.ndarray,
+    min_rect_fill: float = 0.92,
+    poly_eps_factor: float = 0.008,
+    coarse_eps_factor: float = 0.025,
+) -> tuple[int, float]:
+    """
+    Returns `(num_vertices, curviness)` for the largest external contour in `mask`.
+    - `num_vertices`: 4 for rectangular pieces, otherwise vertex count after Douglas-Peucker simplification.
+    - `curviness`: relative area deviation between the true contour and a coarse chord polygon.
+    """
+    padded = cv2.copyMakeBorder(mask.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    contours, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return 0, 0.0
+
+    contour = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(contour))
+    perimeter = float(cv2.arcLength(contour, closed=True))
+    if area <= 0.0 or perimeter <= 0.0:
+        return 0, 0.0
+
+    approx_coarse = cv2.approxPolyDP(contour, epsilon=coarse_eps_factor * perimeter, closed=True)
+    coarse_area = float(cv2.contourArea(approx_coarse))
+    curviness = abs(area - coarse_area) / area
+
+    _, (w, h), _ = cv2.minAreaRect(contour)
+    if w > 0.0 and h > 0.0 and (area / (w * h)) >= min_rect_fill:
+        return 4, curviness
+
+    approx_fine = cv2.approxPolyDP(contour, epsilon=poly_eps_factor * perimeter, closed=True)
+    return int(len(approx_fine)), curviness
 
 
 def _classify_content_masks(gray: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
