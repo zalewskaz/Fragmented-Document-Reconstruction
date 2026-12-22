@@ -520,9 +520,9 @@ class SidebarFrameModule1(ctk.CTkFrame):
                 
                 self.lines_n_entry = CTkSpinbox(
                     self.dynamic_params_frame,
-                    start_value=10,
+                    start_value=6,
                     min_value=2,
-                    max_value=100
+                    max_value=30
                     )
                 self.lines_n_entry.grid(row=1, column=1, pady=5, sticky="ew")
 
@@ -534,7 +534,7 @@ class SidebarFrameModule1(ctk.CTkFrame):
 
                 self.lines_n_entry = CTkSpinbox(
                     self.dynamic_params_frame,
-                    start_value=5,
+                    start_value=3,
                     min_value=2,
                     max_value=10
                     )
@@ -561,7 +561,7 @@ class SidebarFrameModule1(ctk.CTkFrame):
 
                 self.points_n_entry = CTkSpinbox(
                     self.dynamic_params_frame,
-                    start_value=5,
+                    start_value=8,
                     min_value=2,
                     max_value=150
                     )
@@ -575,7 +575,7 @@ class SidebarFrameModule1(ctk.CTkFrame):
 
                 self.lines_n_entry = CTkSpinbox(
                     self.dynamic_params_frame,
-                    start_value=5,
+                    start_value=3,
                     min_value=1,
                     max_value=15
                     )
