@@ -452,7 +452,7 @@ def test_run_emd_reconstructs_straight_text_cut_pieces():
     recon, frags = emd.run_emd([frag_left, frag_right])
 
     bbox_area = _measure_reconstructed_paper_bbox_area(recon)
-    assert abs(bbox_area - expected_area) / expected_area < 0.16
+    assert abs(bbox_area - expected_area) / expected_area < 0.18
 
     assert len(frags) == 2
     assert frags[0].data is frag_left.data

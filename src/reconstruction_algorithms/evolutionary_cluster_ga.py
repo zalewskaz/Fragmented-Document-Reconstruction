@@ -6,7 +6,7 @@ from tqdm import tqdm
 import math
 import copy
 import cv2
-from processing import orient_fragments, straighten_fragments, pick_background_colour, DARK_BACKGROUND
+from processing import orient_fragment, orient_fragments, straighten_fragments, pick_background_colour, DARK_BACKGROUND
 from functools import partial
 from models import ImageFragment
 
@@ -1374,9 +1374,58 @@ def run_evolution_cluster(
         return None, []
 
     if progress_callback is not None:
-        progress_callback(0.99, "Rendering reconstruction...")
+        progress_callback(0.98, "Orienting assembled document...")
 
     best_layout = decode_path_to_layout(best_individual, fragments, contour_anchors, width, height)
+
+    # Render with transparent background so orient_fragment only inspects actual paper pixels
+    transparent_canvas = render_reconstruction(
+        best_chromosome=best_layout,
+        fragments=fragments,
+        board_width=width,
+        board_height=height,
+        bg_colour=(0, 0, 0, 0),
+    )
+    oriented_doc, _ = orient_fragment(
+        ImageFragment(data=transparent_canvas, original_x=0, original_y=0, rotation=0.0),
+        stop_callback=stop_callback,
+    )
+    if stopped():
+        return None, []
+
+    turns = int(round(oriented_doc.rotation / 90.0)) % 4
+    if turns > 0:
+        canvas_h, canvas_w = transparent_canvas.shape[:2]
+        min_x = min(0, *(int(gene[0]) for gene in best_layout))
+        min_y = min(0, *(int(gene[1]) for gene in best_layout))
+
+        rotated_layout = []
+        for frag, (x, y, rot) in zip(fragments, best_layout):
+            h, w = frag.data.shape[:2]
+            rad = math.radians(rot)
+            cos_v, sin_v = abs(math.cos(rad)), abs(math.sin(rad))
+            new_w = int((h * sin_v) + (w * cos_v))
+            new_h = int((h * cos_v) + (w * sin_v))
+
+            draw_x = int(x) - min_x
+            draw_y = int(y) - min_y
+
+            if turns == 1:
+                rx, ry = draw_y, canvas_w - (draw_x + new_w)
+            elif turns == 2:
+                rx, ry = canvas_w - (draw_x + new_w), canvas_h - (draw_y + new_h)
+            else:  # turns == 3
+                rx, ry = canvas_h - (draw_y + new_h), draw_x
+
+            rotated_layout.append([float(rx), float(ry), float((rot + 90.0 * turns) % 360.0)])
+
+        best_layout = rotated_layout
+        if turns % 2 == 1:
+            width, height = height, width
+
+    if progress_callback is not None:
+        progress_callback(0.99, "Rendering reconstruction...")
+
     result_matrix = render_reconstruction(
         best_chromosome=best_layout,
         fragments=fragments,

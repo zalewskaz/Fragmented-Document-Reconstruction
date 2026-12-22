@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from models import ImageFragment
 from tqdm import tqdm
 from processing.background_arrange import pick_background_colour, DARK_BACKGROUND
+from processing.fragment_orientation import orient_fragment
+from processing import straighten_fragments
 
 
 @dataclass
@@ -24,6 +26,12 @@ class ProcessedFragment:
     text_line_angle: float      # Dominant text-line orientation in [0, pi)
     has_text_lines: bool        # True if fragment has clear directional text rows
     is_bidirectional: bool      # True if page mixes horizontal & vertical text regions
+
+@dataclass
+class CompositePiece:
+    image_bgra: np.ndarray
+    proc: ProcessedFragment
+    members: list[tuple[ImageFragment, np.ndarray]]
 
 class _ProgressBridge:
     """Forwards `pbar.update(step)` calls to both tqdm (when enabled) and `progress_callback`."""
@@ -44,6 +52,104 @@ class _ProgressBridge:
             overall = self._start + (self._end - self._start) * ratio
             self._cb(overall, "Matching curved seams...")
 
+def _rot90_affine_2x3(w: int, h: int, turns: int) -> np.ndarray:
+    turns %= 4
+    if turns == 0:
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    if turns == 1:  # 90 deg CCW
+        return np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, float(w)]], dtype=np.float64)
+    if turns == 2:  # 180 deg
+        return np.array([[-1.0, 0.0, float(w)], [0.0, -1.0, float(h)]], dtype=np.float64)
+    return np.array([[0.0, -1.0, float(h)], [1.0, 0.0, 0.0]], dtype=np.float64)
+
+
+def _deskew_and_orient_piece(
+    piece: CompositePiece,
+    stop_callback=None,
+) -> CompositePiece | None:
+    """
+    Straightens a tilted assembled document using deterministic text-line structure tensors
+    first (with `straighten_fragments` as a fallback for non-text pages), then snaps its
+    90-degree orientation via `orient_fragment`.
+    """
+    def stopped() -> bool:
+        return stop_callback is not None and stop_callback()
+
+    doc_bgra = piece.image_bgra
+    members = list(piece.members)
+
+    mask = (doc_bgra[:, :, 3] > 127).astype(np.uint8) * 255
+    ink_map = _extract_ink_map(doc_bgra, mask)
+    line_angle, has_text, is_bidir = _estimate_text_line_orientation(ink_map, mask)
+
+    horizontal_locked = False
+
+    if has_text and not is_bidir:
+        tilt_rad = ((line_angle + 0.25 * np.pi) % (0.5 * np.pi)) - 0.25 * np.pi
+        tilt_deg = float(np.degrees(tilt_rad))
+
+        if abs(tilt_deg) > 1.0:
+            h_old, w_old = doc_bgra.shape[:2]
+            M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), tilt_deg, 1.0)
+            cos_v, sin_v = abs(M_deskew[0, 0]), abs(M_deskew[0, 1])
+            w_new = int(np.ceil(h_old * sin_v + w_old * cos_v))
+            h_new = int(np.ceil(h_old * cos_v + w_old * sin_v))
+            M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
+            M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
+
+            doc_bgra = cv2.warpAffine(
+                doc_bgra,
+                M_deskew,
+                (w_new, h_new),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+            members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
+
+        applied_deg = tilt_deg if abs(tilt_deg) > 1.0 else 0.0
+        final_line_angle = (line_angle - np.radians(applied_deg)) % np.pi
+        if min(final_line_angle, np.pi - final_line_angle) < np.radians(15.0):
+            horizontal_locked = True
+    else:
+        doc_frag = ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0)
+        straightened_list = (
+            straighten_fragments([doc_frag], stop_callback)
+            if stop_callback is not None
+            else straighten_fragments([doc_frag])
+        )
+        if stopped():
+            return None
+
+        straightened_doc, _ = straightened_list[0]
+        delta_deg = float(straightened_doc.rotation % 360.0)
+        if delta_deg > 1e-3 and abs(delta_deg - 360.0) > 1e-3:
+            h_old, w_old = doc_bgra.shape[:2]
+            h_new, w_new = straightened_doc.data.shape[:2]
+            M_deskew = cv2.getRotationMatrix2D((w_old / 2.0, h_old / 2.0), delta_deg, 1.0)
+            M_deskew[0, 2] += (w_new / 2.0) - (w_old / 2.0)
+            M_deskew[1, 2] += (h_new / 2.0) - (h_old / 2.0)
+
+            doc_bgra = straightened_doc.data
+            members = [(frag, _compose_affine_2x3(M_deskew, M)) for frag, M in members]
+
+    oriented_doc, _ = orient_fragment(
+        ImageFragment(data=doc_bgra, original_x=0, original_y=0, rotation=0.0),
+        stop_callback=stop_callback,
+    )
+    if stopped():
+        return None
+
+    turns = int(round(oriented_doc.rotation / 90.0)) % 4
+    if horizontal_locked and turns in (1, 3):
+        turns = 0
+    if turns > 0:
+        h_cur, w_cur = doc_bgra.shape[:2]
+        M_rot = _rot90_affine_2x3(w_cur, h_cur, turns)
+        doc_bgra = oriented_doc.data
+        members = [(frag, _compose_affine_2x3(M_rot, M)) for frag, M in members]
+
+    return CompositePiece(image_bgra=doc_bgra, proc=piece.proc, members=members)
 
 def _extract_ink_map(bgra: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """
@@ -759,7 +865,7 @@ def compute_rigid_alignment(
     elif seg_curv > 0.035:
         max_slide, step_slide = 36, 4
     else:
-        max_slide, step_slide = 72, 4
+        max_slide, step_slide = 160, 2
 
     tangent = dst_pts[-1] - dst_pts[0]
     t_norm = float(np.linalg.norm(tangent))
@@ -775,7 +881,10 @@ def compute_rigid_alignment(
             M_cand = _refine_alignment_icp(
                 M_shifted, f1, f2, src_pts, dst_pts, iterations=6, max_overlap_pixels=overlap_cap
             )
-            anchor_prior = 0.80 + 0.20 * float(np.exp(-0.5 * (ds / 36.0) ** 2))
+            if seg_curv > 0.035:
+                anchor_prior = 0.80 + 0.20 * float(np.exp(-0.5 * (ds / 36.0) ** 2))
+            else:
+                anchor_prior = 1.0
             score = _score_alignment_candidate(f1, f2, M_cand) * anchor_prior
             if score > best_score:
                 best_score = score
@@ -1121,14 +1230,6 @@ def _fallback_boundary_slide_alignment(
     ])
     return np.hstack((R, t.reshape(2, 1)))
 
-
-@dataclass
-class CompositePiece:
-    image_bgra: np.ndarray
-    proc: ProcessedFragment
-    members: list[tuple[ImageFragment, np.ndarray]]
-
-
 def _compose_affine_2x3(M_outer: np.ndarray, M_inner: np.ndarray) -> np.ndarray:
     A = np.vstack((M_outer, [0.0, 0.0, 1.0]))
     B = np.vstack((M_inner, [0.0, 0.0, 1.0]))
@@ -1440,6 +1541,14 @@ def run_emd(
 
         if pbar.n < pbar.total:
             pbar.update(pbar.total - pbar.n)
+
+    if progress_callback is not None:
+        progress_callback(0.98, "Straightening & orienting document...")
+
+    oriented_piece = _deskew_and_orient_piece(pieces[0], stop_callback=stop_callback)
+    if oriented_piece is None:
+        return None, []
+    pieces[0] = oriented_piece
 
     if progress_callback is not None:
         progress_callback(0.99, "Rendering result...")
