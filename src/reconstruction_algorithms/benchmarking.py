@@ -15,6 +15,11 @@ import random
 import time
 from typing import Any, Callable
 from datetime import datetime
+import json
+import os
+import zlib
+import re
+import socket
 
 import cv2
 import numpy as np
@@ -43,6 +48,24 @@ from scipy.spatial import cKDTree
 
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
+
+def _imread_unicode(path: Path, flags: int = cv2.IMREAD_UNCHANGED) -> np.ndarray | None:
+    if not path.is_file():
+        return None
+    data = np.fromfile(str(path), dtype=np.uint8)
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, flags)
+
+
+def _imwrite_unicode(path: Path, image: np.ndarray) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ext = path.suffix or ".png"
+    ok, encoded = cv2.imencode(ext, image)
+    if not ok:
+        return False
+    path.write_bytes(encoded.tobytes())
+    return True
 
 def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray]:
     """Extracts translation- and rotation-invariant shape + ink descriptors from a BGRA fragment."""
@@ -188,7 +211,7 @@ def location_and_rotation(
         return {
             "loc_err_px": float("inf"),
             "rot_err_deg": float("inf"),
-            "loc_rot_score": float("inf"),
+            "loc_rot_error": float("inf"),
         }
 
     total_loc_err = 0.0
@@ -228,7 +251,7 @@ def location_and_rotation(
     return {
         "loc_err_px": loc_err_px,
         "rot_err_deg": rot_err_deg,
-        "loc_rot_score": score,
+        "loc_rot_error": score,
     }
 
 
@@ -249,14 +272,14 @@ def full_location_and_rotation(
         return {
             "loc_err_px": float("inf"),
             "rot_err_deg": float("inf"),
-            "loc_rot_score": float("inf"),
+            "loc_rot_error": float("inf"),
         }
 
     rec_id_to_idx = {id(frag): idx for idx, frag in enumerate(reconstructed_fragments)}
     best_breakdown = {
         "loc_err_px": float("inf"),
         "rot_err_deg": float("inf"),
-        "loc_rot_score": float("inf"),
+        "loc_rot_error": float("inf"),
     }
 
     for orig_anchor, rec_anchor in base_pairs:
@@ -271,7 +294,7 @@ def full_location_and_rotation(
         breakdown = location_and_rotation(
             aligned_pairs, w_loc=w_loc, w_rot=w_rot, max_loc_error=max_loc_error
         )
-        if breakdown["loc_rot_score"] < best_breakdown["loc_rot_score"]:
+        if breakdown["loc_rot_error"] < best_breakdown["loc_rot_error"]:
             best_breakdown = breakdown
 
     return best_breakdown
@@ -355,16 +378,146 @@ def ocr_edit_distance_metric(
         cer = 0.0 if not rec_text else 1.0
 
     return {
-        "ocr_edit_dist": edit_dist,
         "ocr_cer": cer,
         "orig_text": orig_text,
         "rec_text": rec_text,
     }
 
+def _format_param_value(val: Any) -> str:
+    if isinstance(val, (int, float, str, bool)) or val is None:
+        return str(val)
+    return type(val).__name__
+
+
 def _format_params(params: dict[str, Any] | None) -> str:
     if not params:
         return "default"
-    return ", ".join(f"{k}={v}" for k, v in params.items())
+    return ", ".join(f"{k}={_format_param_value(v)}" for k, v in sorted(params.items()))
+
+def _to_project_rel_path(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT_DIR.resolve()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def _from_project_rel_path(path_str: str) -> Path:
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    return ROOT_DIR / p
+
+
+def _save_fragments_npz(fragments: list[ImageFragment], npz_path: Path) -> None:
+    npz_path.parent.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, Any] = {
+        "count": np.array(len(fragments), dtype=np.int32),
+    }
+    for idx, frag in enumerate(fragments):
+        arrays[f"data_{idx}"] = frag.data
+        arrays[f"x_{idx}"] = np.array(frag.original_x, dtype=np.int32)
+        arrays[f"y_{idx}"] = np.array(frag.original_y, dtype=np.int32)
+        arrays[f"rot_{idx}"] = np.array(frag.rotation, dtype=np.float64)
+    np.savez_compressed(npz_path, **arrays)
+
+
+def _load_fragments_npz(npz_path: Path) -> list[ImageFragment]:
+    with np.load(npz_path, allow_pickle=False) as archive:
+        count = int(archive["count"])
+        fragments: list[ImageFragment] = []
+        for idx in range(count):
+            fragments.append(
+                ImageFragment(
+                    data=archive[f"data_{idx}"],
+                    original_x=int(archive[f"x_{idx}"]),
+                    original_y=int(archive[f"y_{idx}"]),
+                    rotation=float(archive[f"rot_{idx}"]),
+                )
+            )
+    return fragments
+
+
+def _save_manifest_atomic(manifest_path: Path, entries: list[dict[str, Any]]) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    with open(tmp_path, mode="w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, manifest_path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
+def _get_run_tag() -> str:
+    host = re.sub(r"[^a-zA-Z0-9_-]", "_", socket.gethostname())
+    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return f"{host}_{ts}"
+
+
+def _load_all_manifests(manifests_dir: Path) -> list[dict[str, Any]]:
+    if not manifests_dir.is_dir():
+        return []
+    merged: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for path in sorted(manifests_dir.glob("manifest_*.json")):
+        with open(path, mode="r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            continue
+        for entry in data:
+            key = (
+                entry["doc_id"],
+                entry["split_method"],
+                entry["split_params_str"],
+                entry["rotation_opt"],
+                entry["edge_pixel_opt"],
+            )
+            merged[key] = entry
+    return list(merged.values())
+
+
+def _load_all_csv_rows(runs_dir: Path) -> list[dict[str, str]]:
+    if not runs_dir.is_dir():
+        return []
+    all_rows: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for path in sorted(runs_dir.glob("results_*.csv")):
+        with open(path, mode="r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                key = (
+                    row["cut_id"],
+                    row["reconstruct"],
+                    row["rec_params"],
+                )
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    all_rows.append(row)
+    return all_rows
+
+
+def merge_all_results(runs_dir: Path, merged_csv_path: Path) -> list[dict[str, str]]:
+    """Combines all per-machine/per-run CSV files from `runs_dir` into one deduplicated CSV."""
+    rows = _load_all_csv_rows(runs_dir)
+    if rows:
+        save_results_csv(rows, merged_csv_path)
+    return rows
+
+
+def _append_csv_row(csv_path: Path, row: dict[str, Any], fieldnames: list[str]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    file_exists = csv_path.is_file() and csv_path.stat().st_size > 0
+    with open(csv_path, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+        f.flush()
 
 @dataclass
 class PreparedBenchmarkCase:
@@ -379,6 +532,7 @@ class PreparedBenchmarkCase:
     extracted_fragments: list[ImageFragment]
     detected_shape: Shape
     extract_time_s: float
+    cut_id: str = ""
 
 
 def prepare_benchmark_case(
@@ -423,6 +577,43 @@ def prepare_benchmark_case(
         extract_time_s=extract_time_s,
     )
 
+def load_prepared_case_from_manifest_entry(
+    entry: dict[str, Any],
+    extraction_method: ExtractionMethod = ExtractionMethod.FLOOD_FILL,
+) -> PreparedBenchmarkCase:
+    """Loads a pre-cut document from disk, extracts its fragments and detects their global shape."""
+    image_path = _from_project_rel_path(entry["image_path"])
+    cut_image_path = _from_project_rel_path(entry["cut_image_path"])
+    gt_fragments_path = _from_project_rel_path(entry["gt_fragments_path"])
+
+    image = read_image(image_path)
+    pieces_on_background = _imread_unicode(cut_image_path, cv2.IMREAD_UNCHANGED)
+    if pieces_on_background is None:
+        raise FileNotFoundError(f"Cut document image missing: {cut_image_path}")
+
+    original_fragments = _load_fragments_npz(gt_fragments_path)
+
+    t_ext_start = time.perf_counter()
+    extraction_mask, _ = get_fragment_contours(pieces_on_background, extraction_method)
+    extracted_fragments = extract_fragments(pieces_on_background, extraction_mask)
+    extract_time_s = time.perf_counter() - t_ext_start
+
+    detected_shape = get_shape(extracted_fragments)
+
+    return PreparedBenchmarkCase(
+        image_path=image_path,
+        image=image,
+        splitting_method=SplittingMethod(entry["split_method"]),
+        splitting_params=dict(entry["split_params"]),
+        rotation_option=entry["rotation_opt"],
+        extraction_method=extraction_method,
+        seed=int(entry.get("seed", 42)),
+        original_fragments=original_fragments,
+        extracted_fragments=extracted_fragments,
+        detected_shape=detected_shape,
+        extract_time_s=extract_time_s,
+        cut_id=entry["cut_id"],
+    )
 
 def evaluate_reconstruction(
     case: PreparedBenchmarkCase,
@@ -461,7 +652,6 @@ def evaluate_reconstruction(
 
     n_orig = len(case.original_fragments)
     n_ext = len(case.extracted_fragments)
-    frag_ratio = (n_ext / n_orig) if n_orig > 0 else 0.0
 
     features = {
         k: (round(v, 4) if isinstance(v, float) else v)
@@ -470,22 +660,17 @@ def evaluate_reconstruction(
     }
 
     row_dict = {
+        "cut_id": case.cut_id,
         "doc_id": case.image_path.stem,
-        "split_method": case.splitting_method.value,
-        "split_params": _format_params(case.splitting_params),
         "detected_shape": case.detected_shape.value,
-        "rotation_opt": case.rotation_option,
         "reconstruct": reconstruct_name,
         "rec_params": _format_params(reconstruct_params),
-        "orig_frags": n_orig,
         "ext_frags": n_ext,
-        "frag_ratio": round(frag_ratio, 3),
         "extract_time": round(case.extract_time_s, 2),
         "reconstruct_time": round(reconstruct_time_s, 2),
         "loc_err_px": round(pose_metrics["loc_err_px"], 2),
         "rot_err_deg": round(pose_metrics["rot_err_deg"], 2),
-        "loc_rot_score": round(pose_metrics["loc_rot_score"], 2),
-        "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
+        "loc_rot_error": round(pose_metrics["loc_rot_error"], 2),
         "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
         **features,
     }
@@ -495,7 +680,6 @@ def evaluate_reconstruction(
         "split_method": case.splitting_method.value,
         "detected_shape": case.detected_shape.value,
         "reconstruct": reconstruct_name,
-        "ocr_edit_dist": ocr_metrics["ocr_edit_dist"],
         "ocr_cer": round(ocr_metrics["ocr_cer"], 4),
         "orig_text": ocr_metrics["orig_text"],
         "rec_text": ocr_metrics["rec_text"],
@@ -808,7 +992,7 @@ def save_ocr_debug(ocr_logs: list[dict[str, Any]], out_path: Path) -> None:
         for log in ocr_logs:
             f.write(
                 f"=== {log['doc_id']} | {log['split_method']} ({log['detected_shape']}) | "
-                f"{log['reconstruct']} | edit_dist={log['ocr_edit_dist']} | cer={log['ocr_cer']} ===\n"
+                f"{log['reconstruct']} | cer={log['ocr_cer']} ===\n"
             )
             f.write(f"[ORIG ({len(log['orig_text'])})]: {log['orig_text']}\n")
             f.write(f"[REC  ({len(log['rec_text'])})]: {log['rec_text']}\n\n")
@@ -836,14 +1020,14 @@ def render_benchmark_preview(image: np.ndarray, row: dict[str, Any]) -> np.ndarr
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     line_1 = (
-        f"Doc: {row['doc_id']} | Split: {row['split_method']} ({row['detected_shape']}) | "
+        f"Cut: {row.get('cut_id', row['doc_id'])} ({row['detected_shape']}) | "
         f"Method: {row['reconstruct']}"
     )
     line_2 = (
         f"Loc err: {row['loc_err_px']} px | Rot err: {row['rot_err_deg']} deg | "
-        f"Score: {row['loc_rot_score']} | Time: {row['reconstruct_time']}s"
+        f"Error: {row['loc_rot_error']} | Time: {row['reconstruct_time']}s"
     )
-    line_3 = f"OCR CER: {row['ocr_cer']} (dist: {row['ocr_edit_dist']})"
+    line_3 = f"OCR CER: {row['ocr_cer']}"
 
     lines = [line_1, line_2, line_3]
 
@@ -908,356 +1092,507 @@ def show_benchmark_viewer(previews: list[tuple[str, np.ndarray]]) -> None:
 
     cv2.destroyAllWindows()
 
+def _sample_strips_scenario(rng: random.Random) -> dict[str, Any]:
+    method = rng.choice([
+        SplittingMethod.EVEN_VERTICAL,
+        SplittingMethod.EVEN_HORIZONTAL,
+        SplittingMethod.RANDOM_VERTICAL,
+        SplittingMethod.RANDOM_HORIZONTAL,
+    ])
+    # Sidebar range: 2..40 (capped at 30 to avoid sub-10px strips on narrow pages)
+    n_strips = rng.randint(2, 30)
+    if method in (SplittingMethod.EVEN_VERTICAL, SplittingMethod.RANDOM_VERTICAL):
+        params = {"strips_vertical_n": n_strips}
+    else:
+        params = {"strips_horizontal_n": n_strips}
+
+    return {
+        "splitting_method": method,
+        "splitting_params": params,
+        "rotation_option": rng.choice([opt.value for opt in RotationOption]),
+    }
+
+
+def _sample_rectangles_scenario(rng: random.Random) -> dict[str, Any]:
+    method = rng.choice([
+        SplittingMethod.EVEN_RECTANGLES,
+        SplittingMethod.RANDOM_RECTANGLES,
+        SplittingMethod.SEGMENTED_STRIPS,
+    ])
+    # Sidebar range: 2..40 (capped at 2..7 so grid size stays within 4..49 pieces)
+    v_n = rng.randint(2, 7)
+    h_n = rng.randint(2, 7)
+
+    if method == SplittingMethod.SEGMENTED_STRIPS:
+        params: dict[str, Any] = {
+            "strips_vertical_n": v_n,
+            "strips_horizontal_n": h_n,
+            "even_width": rng.choice([True, False]),
+            "equal_segments": rng.choice([True, False]),
+        }
+    else:
+        params = {
+            "strips_vertical_n": v_n,
+            "strips_horizontal_n": h_n,
+        }
+
+    return {
+        "splitting_method": method,
+        "splitting_params": params,
+        "rotation_option": rng.choice([opt.value for opt in RotationOption]),
+    }
+
+
+def _sample_polygons_scenario(rng: random.Random) -> dict[str, Any]:
+    method = rng.choice([
+        SplittingMethod.STRAIGHT_POLYGONS,
+        SplittingMethod.POLYLINE_POLYGONS,
+        SplittingMethod.VORONOI_POLYGONS,
+    ])
+
+    if method == SplittingMethod.STRAIGHT_POLYGONS:
+        # Sidebar range: lines_n in 2..100, hierarchical in {False, True}
+        hierarchical = rng.choice([False, True])
+        lines_n = rng.randint(2, 6) if hierarchical else rng.randint(2, 14)
+        params: dict[str, Any] = {
+            "lines_n": lines_n,
+            "hierarchical": hierarchical,
+        }
+    elif method == SplittingMethod.POLYLINE_POLYGONS:
+        # Sidebar range: lines_n in 2..10, points_k in 0..5
+        params = {
+            "lines_n": rng.randint(2, 7),
+            "points_k": rng.randint(1, 4),
+        }
+    else:  # SplittingMethod.VORONOI_POLYGONS
+        # Sidebar range: points_n in 2..150
+        params = {
+            "points_n": rng.randint(3, 25),
+        }
+
+    return {
+        "splitting_method": method,
+        "splitting_params": params,
+        "rotation_option": rng.choice([opt.value for opt in RotationOption]),
+    }
+
+
+def _sample_curves_scenario(rng: random.Random) -> dict[str, Any]:
+    # Sidebar range: lines_n in 1..15, points_k in 1..5
+    params = {
+        "lines_n": rng.randint(2, 6),
+        "points_k": rng.randint(1, 4),
+    }
+    return {
+        "splitting_method": SplittingMethod.BEZIER_CURVES,
+        "splitting_params": params,
+        "rotation_option": rng.choice([opt.value for opt in RotationOption]),
+    }
+
+
+def create_splitting_scenarios(
+    per_group: int = 3,
+    seed: int | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Generates `per_group` distinct random splitting scenarios for each of the 4 shape groups:
+    strips, rectangles, polygons, and curved shapes.
+    """
+    rng = random.Random(seed)
+    samplers = [
+        _sample_strips_scenario,
+        _sample_rectangles_scenario,
+        _sample_polygons_scenario,
+        _sample_curves_scenario,
+    ]
+
+    scenarios: list[dict[str, Any]] = []
+    for sampler in samplers:
+        group_scenarios: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+
+        for _ in range(per_group * 15):
+            if len(group_scenarios) >= per_group:
+                break
+            candidate = sampler(rng)
+            key = (
+                candidate["splitting_method"],
+                tuple(sorted(candidate["splitting_params"].items())),
+                candidate["rotation_option"],
+            )
+            if key not in seen_keys:
+                seen_keys.add(key)
+                group_scenarios.append(candidate)
+
+        scenarios.extend(group_scenarios)
+
+    return scenarios
+
+def generate_cut_cases(
+    doc_paths: list[Path],
+    manifests_dir: Path,
+    cuts_dir: Path,
+    splitting_scenarios: list[dict[str, Any]] | None = None,
+    scenarios_per_group: int = 3,
+    same_scenarios_for_all_docs: bool = False,
+    edge_pixel_option: str = EdgePixelAttributionOption.NON_RANDOM_ATTRIBUTION.value,
+    base_seed: int = 42,
+) -> list[dict[str, Any]]:
+    """
+    Phase 1: Cuts documents and saves each session's manifest to `manifests/manifest_<host>_<timestamp>.json`
+    so parallel runs across multiple machines never cause Git merge conflicts.
+    """
+    cuts_dir.mkdir(parents=True, exist_ok=True)
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+
+    all_entries = _load_all_manifests(manifests_dir)
+    existing_by_key: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for entry in all_entries:
+        cut_img = _from_project_rel_path(entry["cut_image_path"])
+        gt_npz = _from_project_rel_path(entry["gt_fragments_path"])
+        if cut_img.is_file() and gt_npz.is_file():
+            key = (
+                entry["doc_id"],
+                entry["split_method"],
+                entry["split_params_str"],
+                entry["rotation_opt"],
+                entry["edge_pixel_opt"],
+            )
+            existing_by_key[key] = entry
+
+    session_manifest_path = manifests_dir / f"manifest_{_get_run_tag()}.json"
+    session_entries: list[dict[str, Any]] = []
+
+    shared_scenarios = (
+        splitting_scenarios
+        if splitting_scenarios is not None
+        else (create_splitting_scenarios(per_group=scenarios_per_group, seed=base_seed) if same_scenarios_for_all_docs else None)
+    )
+
+    newly_created = 0
+    skipped = 0
+
+    try:
+        for doc_path in doc_paths:
+            doc_id = doc_path.stem
+            if shared_scenarios is not None:
+                doc_scenarios = shared_scenarios
+            else:
+                doc_seed = base_seed + (zlib.crc32(doc_id.encode("utf-8")) & 0xFFFFFFFF)
+                doc_scenarios = create_splitting_scenarios(per_group=scenarios_per_group, seed=doc_seed)
+
+            image: np.ndarray | None = None
+
+            for split_cfg in doc_scenarios:
+                method: SplittingMethod = split_cfg["splitting_method"]
+                params: dict[str, Any] = dict(split_cfg.get("splitting_params", {}))
+                rot_opt: str = split_cfg["rotation_option"]
+                params_str = _format_params(params)
+
+                cut_key = (doc_id, method.value, params_str, rot_opt, edge_pixel_option)
+                if cut_key in existing_by_key:
+                    skipped += 1
+                    continue
+
+                if image is None:
+                    image = read_image(doc_path)
+                height, width = image.shape[:2]
+
+                random.seed(base_seed)
+                np.random.seed(base_seed)
+
+                result_mask = mask_generator.generate_mask(method, height, width, **params)
+                original_fragments, pieces_on_background = image_splitter.fragment_image(
+                    image, result_mask, edge_pixel_option, rot_opt
+                )
+
+                sig = f"{doc_id}|{method.name}|{params_str}|{rot_opt}|{edge_pixel_option}|{base_seed}"
+                short_hash = f"{zlib.crc32(sig.encode('utf-8')) & 0xFFFFFFFF:08x}"
+                cut_id = f"{doc_id}__{method.name}__{short_hash}"
+
+                cut_image_path = cuts_dir / f"{cut_id}.png"
+                gt_fragments_path = cuts_dir / f"{cut_id}_gt.npz"
+
+                if not _imwrite_unicode(cut_image_path, pieces_on_background):
+                    raise IOError(f"Failed to write cut image: {cut_image_path}")
+                _save_fragments_npz(original_fragments, gt_fragments_path)
+
+                new_entry = {
+                    "cut_id": cut_id,
+                    "doc_id": doc_id,
+                    "image_path": _to_project_rel_path(doc_path),
+                    "cut_image_path": _to_project_rel_path(cut_image_path),
+                    "gt_fragments_path": _to_project_rel_path(gt_fragments_path),
+                    "split_method": method.value,
+                    "split_method_name": method.name,
+                    "split_params": params,
+                    "split_params_str": params_str,
+                    "rotation_opt": rot_opt,
+                    "edge_pixel_opt": edge_pixel_option,
+                    "seed": base_seed,
+                    "n_orig_frags": len(original_fragments),
+                }
+
+                session_entries.append(new_entry)
+                existing_by_key[cut_key] = new_entry
+                _save_manifest_atomic(session_manifest_path, session_entries)
+
+                newly_created += 1
+                print(f"[CUT] Saved {cut_id} (new={newly_created}, skipped={skipped})")
+
+    except KeyboardInterrupt:
+        print(f"\n[CUT INTERRUPTED] Saved {newly_created} new cuts in {session_manifest_path.name}.")
+
+    total = len(existing_by_key)
+    print(f"[CUT SUMMARY] New: {newly_created}, skipped: {skipped}, total across all manifests: {total}")
+    return list(existing_by_key.values())
+
+
+def run_reconstruction_benchmark(
+    manifests_dir: Path,
+    reconstruct_scenarios: list[dict[str, Any]],
+    runs_dir: Path,
+    images_out_dir: Path,
+    doc_paths: list[Path] | None = None,
+    extraction_method: ExtractionMethod = ExtractionMethod.FLOOD_FILL,
+    collect_previews: bool = False,
+) -> tuple[list[dict[str, Any]], list[tuple[str, np.ndarray]]]:
+    """
+    Phase 2: Loads all manifests from `manifests_dir`, skips combinations already present in ANY
+    `runs/results_*.csv` file, and writes new results to `runs/results_<host>_<timestamp>.csv`.
+    """
+    manifest_entries = _load_all_manifests(manifests_dir)
+    if not manifest_entries:
+        print(f"[RECONSTRUCT] No manifest entries found in {manifests_dir}")
+        return [], []
+
+    allowed_doc_ids = {p.stem for p in doc_paths} if doc_paths is not None else None
+
+    existing_rows = _load_all_csv_rows(runs_dir)
+    completed_keys: set[tuple[str, str, str]] = {
+        (
+            r["cut_id"],
+            r["reconstruct"],
+            r["rec_params"],
+        )
+        for r in existing_rows
+    }
+
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    images_out_dir.mkdir(parents=True, exist_ok=True)
+    session_csv_path = runs_dir / f"results_{_get_run_tag()}.csv"
+    csv_fieldnames: list[str] | None = None
+
+    all_rows: list[dict[str, Any]] = list(existing_rows)
+    result_previews: list[tuple[str, np.ndarray]] = []
+
+    newly_evaluated = 0
+    skipped = 0
+
+    try:
+        for entry in manifest_entries:
+            doc_id = entry["doc_id"]
+            if allowed_doc_ids is not None and doc_id not in allowed_doc_ids:
+                continue
+
+            cut_id = entry["cut_id"]
+            split_method_val = entry["split_method"]
+
+            pending_recs = []
+            for rec_cfg in reconstruct_scenarios:
+                rec_name = rec_cfg["reconstruct_name"]
+                rec_params_str = _format_params(rec_cfg.get("reconstruct_params"))
+                run_key = (cut_id, rec_name, rec_params_str)
+                if run_key in completed_keys:
+                    skipped += 1
+                else:
+                    pending_recs.append((rec_cfg, run_key))
+
+            if not pending_recs:
+                continue
+
+            case = load_prepared_case_from_manifest_entry(entry, extraction_method=extraction_method)
+
+            for rec_cfg, run_key in pending_recs:
+                if case.detected_shape not in rec_cfg["supported_shapes"]:
+                    continue
+
+                rec_name = rec_cfg["reconstruct_name"]
+                try:
+                    row, result_image, _ = evaluate_reconstruction(
+                        case=case,
+                        reconstruct_name=rec_name,
+                        reconstruct_fn=rec_cfg["reconstruct_fn"],
+                        reconstruct_params=rec_cfg.get("reconstruct_params"),
+                    )
+
+                    if csv_fieldnames is None:
+                        csv_fieldnames = list(row.keys())
+
+                    _append_csv_row(session_csv_path, row, csv_fieldnames)
+                    completed_keys.add(run_key)
+                    all_rows.append(row)
+
+                    safe_rec = rec_name.replace(" ", "_").replace("+", "_")
+                    cut_id = entry.get("cut_id", f"{doc_id}__{case.splitting_method.name}")
+                    out_img_name = f"{cut_id}__{safe_rec}.png"
+                    _imwrite_unicode(images_out_dir / out_img_name, result_image)
+
+                    if collect_previews:
+                        preview_img = render_benchmark_preview(result_image, row)
+                        title = f"{doc_id} | {case.splitting_method.value} | {rec_name}"
+                        result_previews.append((title, preview_img))
+
+                    newly_evaluated += 1
+                    print(
+                        f"[RECONSTRUCT] {doc_id} | {split_method_val} | {rec_name} "
+                        f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
+                        f"(new={newly_evaluated}, skipped={skipped})"
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    print(f"  [ERROR] {doc_id} | {split_method_val} | {rec_name}: {exc}")
+
+    except KeyboardInterrupt:
+        print(
+            f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
+            f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+        )
+
+    print(
+        f"[RECONSTRUCT SUMMARY] New: {newly_evaluated}, skipped: {skipped}, "
+        f"total across all runs: {len(all_rows)}"
+    )
+    return all_rows, result_previews
+
+
+RECONSTRUCT_FN_MAP: dict[str, Callable[..., tuple[np.ndarray, list[ImageFragment]]]] = {
+    "run_pairwise": run_pairwise,
+    "run_rectangles": run_rectangles,
+    "run_emd": run_emd,
+    "run_evolution_cluster": run_evolution_cluster,
+}
+
+
+def load_reconstruct_scenarios(
+    scenarios_json_path: Path,
+    edge_model: Any | None = None,
+    include_disabled: bool = False,
+) -> list[dict[str, Any]]:
+    """Loads reconstruction scenarios from JSON and resolves function names, Shape enums, and model weights."""
+    with open(scenarios_json_path, mode="r", encoding="utf-8") as f:
+        raw_scenarios = json.load(f)
+
+    all_shapes = {Shape.STRIPS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
+    loaded: list[dict[str, Any]] = []
+
+    for item in raw_scenarios:
+        if not include_disabled and not item.get("enabled", True):
+            continue
+
+        fn_name = item["reconstruct_fn"]
+        if fn_name not in RECONSTRUCT_FN_MAP:
+            raise ValueError(f"Unknown reconstruct_fn '{fn_name}' in {scenarios_json_path}")
+
+        raw_shapes = item.get("supported_shapes", "ALL")
+        if raw_shapes == "ALL":
+            supported_shapes = set(all_shapes)
+        else:
+            supported_shapes = {
+                Shape[s.upper()] if s.upper() in Shape.__members__ else Shape(s)
+                for s in raw_shapes
+            }
+
+        params = dict(item.get("reconstruct_params", {}))
+        if params.get("model") == "__EDGE_MODEL__":
+            if edge_model is None:
+                device = default_device()
+                if not EDGE_WEIGHTS_PATH.is_file():
+                    raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
+                edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+            params["model"] = edge_model
+
+        loaded.append({
+            "reconstruct_name": item["reconstruct_name"],
+            "supported_shapes": supported_shapes,
+            "reconstruct_fn": RECONSTRUCT_FN_MAP[fn_name],
+            "reconstruct_params": params,
+        })
+
+    return loaded
+
 
 if __name__ == "__main__":
-    # TODO: add more documents and scenarios
-    docs_dir = DATA_DIR / "full_docs"
-    doc_paths = sorted(docs_dir.glob("*.tif"))[:1] # + png
+    bench_type = "SHORT" # "LONG"
 
-    device = default_device()
-    if not EDGE_WEIGHTS_PATH.is_file():
-        raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
-    edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+    # Change into test images
+    docs_dir = DATA_DIR / "full_docs"
+    doc_paths = sorted(
+        p for p in docs_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".tif", ".tiff", ".png"}
+    )[:1]
+
+    benchmark_dir = RESULTS_DIR / f"benchmark_{bench_type.lower()}"
+    manifests_dir = benchmark_dir / "manifests"
+    cuts_dir = benchmark_dir / "cuts"
+    runs_dir = benchmark_dir / "runs"
+    images_out_dir = benchmark_dir / "images"
 
     ALL_SHAPES = {Shape.STRIPS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
 
     SHOW_PREVIEW = True
 
     splitting_scenarios = [
-        # {
-        #     "splitting_method": SplittingMethod.EVEN_VERTICAL,
-        #     "splitting_params": {"strips_vertical_n": 8},
-        #     "rotation_option": RotationOption.NO_ROTATION.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.EVEN_HORIZONTAL,
-        #     "splitting_params": {"strips_horizontal_n": 5},
-        #     "rotation_option": RotationOption.NO_ROTATION.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.EVEN_RECTANGLES,
-        #     "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 3},
-        #     "rotation_option": RotationOption.ROTATION_90DEG.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
-        #     "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
-        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
-        #     "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
-        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.VORONOI_POLYGONS,
-        #     "splitting_params": {"points_n": 10},
-        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        # },
         {
-            "splitting_method": SplittingMethod.VORONOI_POLYGONS,
-            "splitting_params": {"points_n": 5},
+            "splitting_method": SplittingMethod.RANDOM_VERTICAL,
+            "splitting_params": {"strips_vertical_n": 8},
+            "rotation_option": RotationOption.NO_ROTATION.value,
+        },
+        {
+            "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
+            "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
             "rotation_option": RotationOption.ROTATION_RANDOM.value,
         },
-        # {
-        #     "splitting_method": SplittingMethod.BEZIER_CURVES,
-        #     "splitting_params": {"lines_n": 3, "points_k": 2},
-        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        # },
-        # {
-        #     "splitting_method": SplittingMethod.BEZIER_CURVES,
-        #     "splitting_params": {"lines_n": 2, "points_k": 1},
-        #     "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        # },
-    ]
-
-    reconstruct_scenarios = [
-        # {
-        #     "reconstruct_name": "Pairwise MGC+ATSP",
-        #     "supported_shapes": {Shape.STRIPS},
-        #     "reconstruct_fn": run_pairwise,
-        #     "reconstruct_params": {"matching_algorithm": "atsp", 
-        #                             "scoring_function": "mahalanobis gradient compatibility", 
-        #                             "use_anchor": False,
-        #                             "blank_edge_protection": True,
-        #                             "ratio_normalization": False,
-        #                             "use_best_buddies": False,}
-        # },
-        # {
-        #     "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
-        #     "supported_shapes": {Shape.STRIPS},
-        #     "reconstruct_fn": run_pairwise,
-        #     "reconstruct_params": {"matching_algorithm": "greedy recursive", 
-        #                             "scoring_function": "compare edge pixels", 
-        #                             "blur_fraction": 0.5,
-        #                             "scoring_norm": "L1",
-        #                             "blank_edge_protection": True,
-        #                             "ratio_normalization": False,
-        #                             "use_best_buddies": False,}
-        # },
-        # {
-        #     "reconstruct_name": "Neural Network",
-        #     "supported_shapes": {Shape.STRIPS, Shape.RECTANGLES, Shape.GRID, Shape.SEGMENTS},
-        #     "reconstruct_fn": run_rectangles,
-        #     "reconstruct_params": {"model": edge_model}
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (default)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "auto",
-        #         "seeds_per_pair": 24,
-        #         "eps_ratio": 0.028,
-        #         "min_common_len": 25.0,
-        #         "allow_blank_borders": False,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (fast)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "auto",
-        #         "seeds_per_pair": 8,
-        #         "eps_ratio": 0.028,
-        #         "min_common_len": 25.0,
-        #         "allow_blank_borders": False,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (high tolerance)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "auto",
-        #         "seeds_per_pair": 36,
-        #         "eps_ratio": 0.045,
-        #         "min_common_len": 20.0,
-        #         "allow_blank_borders": False,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (strict + blank borders)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "auto",
-        #         "seeds_per_pair": 24,
-        #         "eps_ratio": 0.018,
-        #         "min_common_len": 35.0,
-        #         "allow_blank_borders": True,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (straight only)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "straight",
-        #         "seeds_per_pair": 24,
-        #         "eps_ratio": 0.028,
-        #         "min_common_len": 25.0,
-        #         "allow_blank_borders": False,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Partial EMD (curved only)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_emd,
-        #     "reconstruct_params": {
-        #         "cut_mode": "curved",
-        #         "seeds_per_pair": 24,
-        #         "eps_ratio": 0.028,
-        #         "min_common_len": 25.0,
-        #         "allow_blank_borders": False,
-        #         "force_attach_orphans": True,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Evolutionary GA (default)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_evolution_cluster,
-        #     "reconstruct_params": {
-        #         "funkhouser": False,
-        #         "generations": 300,
-        #         "pop_size": 150,
-        #         "scale_factor": 4.0,
-        #         "step_px": 16,
-        #         "min_edge_len": 50.0,
-        #         "crossover_prob": 0.8,
-        #         "mutation_prob": 0.25,
-        #         "k": 3,
-        #         "max_jaccard": 0.85,
-        #         "epsilon": 0.012,
-        #         "w_overlap": 1200.0,
-        #         "w_out": 2500.0,
-        #         "w_compact": 2.5,
-        #         "w_edge_len": 60.0,
-        #         "w_color_diff": 1.5,
-        #         "w_cycle": 6000.0,
-        #         "w_ink_match": 300.0,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Evolutionary GA (Funkhouser pre-matching)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_evolution_cluster,
-        #     "reconstruct_params": {
-        #         "funkhouser": True,
-        #         "top_k": 5,
-        #         "generations": 300,
-        #         "pop_size": 150,
-        #         "scale_factor": 4.0,
-        #         "step_px": 16,
-        #         "min_edge_len": 50.0,
-        #         "crossover_prob": 0.8,
-        #         "mutation_prob": 0.25,
-        #         "k": 3,
-        #         "max_jaccard": 0.85,
-        #         "epsilon": 0.012,
-        #         "w_overlap": 1200.0,
-        #         "w_out": 2500.0,
-        #         "w_compact": 2.5,
-        #         "w_edge_len": 60.0,
-        #         "w_color_diff": 1.5,
-        #         "w_cycle": 6000.0,
-        #         "w_ink_match": 300.0,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Evolutionary GA (Fast)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_evolution_cluster,
-        #     "reconstruct_params": {
-        #         "funkhouser": True,
-        #         "top_k": 4,
-        #         "generations": 150,
-        #         "pop_size": 80,
-        #         "scale_factor": 5.0,
-        #         "step_px": 24,
-        #         "min_edge_len": 50.0,
-        #         "crossover_prob": 0.85,
-        #         "mutation_prob": 0.3,
-        #         "k": 3,
-        #         "max_jaccard": 0.85,
-        #         "epsilon": 0.015,
-        #         "w_overlap": 1500.0,
-        #         "w_out": 3000.0,
-        #         "w_compact": 3.0,
-        #         "w_edge_len": 75.0,
-        #         "w_color_diff": 1.5,
-        #         "w_cycle": 6000.0,
-        #         "w_ink_match": 350.0,
-        #     },
-        # },
-        # {
-        #     "reconstruct_name": "Evolutionary GA (high precision)",
-        #     "supported_shapes": ALL_SHAPES,
-        #     "reconstruct_fn": run_evolution_cluster,
-        #     "reconstruct_params": {
-        #         "funkhouser": False,
-        #         "generations": 450,
-        #         "pop_size": 220,
-        #         "scale_factor": 2.5,
-        #         "step_px": 10,
-        #         "min_edge_len": 25.0,
-        #         "crossover_prob": 0.8,
-        #         "mutation_prob": 0.25,
-        #         "k": 3,
-        #         "max_jaccard": 0.80,
-        #         "epsilon": 0.008,
-        #         "w_overlap": 600.0,
-        #         "w_out": 1200.0,
-        #         "w_compact": 1.5,
-        #         "w_edge_len": 45.0,
-        #         "w_color_diff": 1.2,
-        #         "w_cycle": 6500.0,
-        #         "w_ink_match": 250.0,
-        #     },
-        # },
         {
-            "reconstruct_name": "Evolutionary GA (text & compactness focused)",
-            "supported_shapes": ALL_SHAPES,
-            "reconstruct_fn": run_evolution_cluster,
-            "reconstruct_params": {
-                "funkhouser": True,
-                "top_k": 6,
-                "generations": 350,
-                "pop_size": 160,
-                "scale_factor": 3.5,
-                "step_px": 14,
-                "min_edge_len": 40.0,
-                "crossover_prob": 0.75,
-                "mutation_prob": 0.35,
-                "k": 4,
-                "max_jaccard": 0.75,
-                "epsilon": 0.012,
-                "w_overlap": 1400.0,
-                "w_out": 2800.0,
-                "w_compact": 4.5,
-                "w_edge_len": 50.0,
-                "w_color_diff": 2.0,
-                "w_cycle": 8000.0,
-                "w_ink_match": 550.0,
-            },
+            "splitting_method": SplittingMethod.VORONOI_POLYGONS,
+            "splitting_params": {"points_n": 6},
+            "rotation_option": RotationOption.NO_ROTATION.value,
+        },
+        {
+            "splitting_method": SplittingMethod.BEZIER_CURVES,
+            "splitting_params": {"lines_n": 2, "points_k": 1},
+            "rotation_option": RotationOption.ROTATION_RANDOM.value,
         },
     ]
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = RESULTS_DIR / f"benchmark_{timestamp}"
-    images_out_dir = run_dir / "images"
-    images_out_dir.mkdir(parents=True, exist_ok=True)
+    reconstruct_scenarios_path = DATA_DIR / "reconstruct_scenarios.json"
+    reconstruct_scenarios = load_reconstruct_scenarios(reconstruct_scenarios_path)
 
-    results: list[dict[str, Any]] = []
-    ocr_logs: list[dict[str, Any]] = []
-    result_previews: list[tuple[str, np.ndarray]] = []
+    generate_cut_cases(
+        doc_paths=doc_paths,
+        manifests_dir=manifests_dir,
+        cuts_dir=cuts_dir,
+        splitting_scenarios=splitting_scenarios if bench_type == "SHORT" else None,
+        scenarios_per_group=3,
+        same_scenarios_for_all_docs=False,
+        edge_pixel_option=EdgePixelAttributionOption.NON_RANDOM_ATTRIBUTION.value,
+        base_seed=42,
+    )
 
-    for doc_path in doc_paths:
-        for split_cfg in splitting_scenarios:
-            case = prepare_benchmark_case(
-                image_path=doc_path,
-                splitting_method=split_cfg["splitting_method"],
-                splitting_params=split_cfg["splitting_params"],
-                extraction_method=ExtractionMethod.FLOOD_FILL,
-                edge_pixel_option=EdgePixelAttributionOption.DISAPPEAR.value,
-                rotation_option=split_cfg["rotation_option"],
-                seed=42,
-            )
-
-            for rec_cfg in reconstruct_scenarios:
-                if case.detected_shape not in rec_cfg["supported_shapes"]:
-                    continue
-
-                try:
-                    row, result_image, ocr_debug = evaluate_reconstruction(
-                        case=case,
-                        reconstruct_name=rec_cfg["reconstruct_name"],
-                        reconstruct_fn=rec_cfg["reconstruct_fn"],
-                        reconstruct_params=rec_cfg["reconstruct_params"],
-                    )
-                    results.append(row)
-                    ocr_logs.append(ocr_debug)
-
-                    preview_img = render_benchmark_preview(result_image, row)
-                    title = f"{doc_path.stem} | {case.splitting_method.value} | {rec_cfg['reconstruct_name']}"
-                    result_previews.append((title, preview_img))
-
-                    safe_rec = rec_cfg["reconstruct_name"].replace(" ", "_").replace("+", "_")
-                    out_img_name = f"{doc_path.stem}__{case.splitting_method.name}__{safe_rec}.png"
-                    cv2.imwrite(str(images_out_dir / out_img_name), result_image)
-                except Exception as exc:
-                    print(f"  [ERROR] {rec_cfg['reconstruct_name']}: {exc}")
+    results, result_previews = run_reconstruction_benchmark(
+        manifests_dir=manifests_dir,
+        reconstruct_scenarios=reconstruct_scenarios,
+        runs_dir=runs_dir,
+        images_out_dir=images_out_dir,
+        doc_paths=None,
+        extraction_method=ExtractionMethod.FLOOD_FILL,
+        collect_previews=SHOW_PREVIEW,
+    )
 
     print("\n" + format_results_table(results))
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    # save_ocr_debug(ocr_logs, run_dir / f"ocr_debug_{timestamp}.txt")
-    save_results_csv(results, run_dir / f"benchmark_results_{timestamp}.csv")
 
     if SHOW_PREVIEW:
         show_benchmark_viewer(result_previews)
+
+    # merge_all_results(runs_dir, benchmark_dir / "benchmark_results_merged.csv")
