@@ -1,6 +1,6 @@
 [
   {
-    "enabled": true,
+    "enabled": false,
     "reconstruct_name": "Pairwise MGC+ATSP",
     "supported_shapes": ["STRIPS"],
     "reconstruct_fn": "run_pairwise",
@@ -29,7 +29,7 @@
     }
   },
   {
-    "enabled": true,
+    "enabled": false,
     "reconstruct_name": "Neural Network",
     "supported_shapes": "ALL",
     "reconstruct_fn": "run_rectangles",
@@ -218,8 +218,8 @@
       "k": 3,
       "max_jaccard": 0.80,
       "epsilon": 0.008,
-      "w_overlap": 600.0,
-      "w_out": 1200.0,
+      "w_overlap": 1200.0,
+      "w_out": 2500.0,
       "w_compact": 1.5,
       "w_edge_len": 45.0,
       "w_color_diff": 1.2,
@@ -243,7 +243,7 @@
       "crossover_prob": 0.75,
       "mutation_prob": 0.35,
       "k": 4,
-      "max_jaccard": 0.75,
+      "max_jaccard": 0.8,
       "epsilon": 0.012,
       "w_overlap": 1400.0,
       "w_out": 2800.0,
@@ -253,5 +253,59 @@
       "w_cycle": 8000.0,
       "w_ink_match": 550.0
     }
-  }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Evolutionary GA (curves & small pieces)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_evolution_cluster",
+    "reconstruct_params": {
+      "funkhouser": true,
+      "top_k": 8,
+      "generations": 350,
+      "pop_size": 160,
+      "scale_factor": 3.0,
+      "step_px": 10,
+      "min_edge_len": 15.0,
+      "crossover_prob": 0.8,
+      "mutation_prob": 0.35,
+      "k": 3,
+      "max_jaccard": 0.85,
+      "epsilon": 0.005,
+      "w_overlap": 1200.0,
+      "w_out": 2500.0,
+      "w_compact": 2.0,
+      "w_edge_len": 70.0,
+      "w_color_diff": 1.5,
+      "w_cycle": 6000.0,
+      "w_ink_match": 350.0
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Evolutionary GA (high exploration / sparse text)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_evolution_cluster",
+    "reconstruct_params": {
+      "funkhouser": true,
+      "top_k": 10,
+      "generations": 350,
+      "pop_size": 150,
+      "scale_factor": 4.0,
+      "step_px": 16,
+      "min_edge_len": 35.0,
+      "crossover_prob": 0.75,
+      "mutation_prob": 0.45,
+      "k": 2,
+      "max_jaccard": 0.85,
+      "epsilon": 0.012,
+      "w_overlap": 1400.0,
+      "w_out": 2800.0,
+      "w_compact": 5.0,
+      "w_edge_len": 90.0,
+      "w_color_diff": 1.0,
+      "w_cycle": 9000.0,
+      "w_ink_match": 200.0
+    }
+  }  
 ]
