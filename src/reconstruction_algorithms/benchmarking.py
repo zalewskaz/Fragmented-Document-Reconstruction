@@ -1484,7 +1484,7 @@ def load_reconstruct_scenarios(
     with open(scenarios_json_path, mode="r", encoding="utf-8") as f:
         raw_scenarios = json.load(f)
 
-    all_shapes = {Shape.STRIPS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
+    all_shapes = {Shape.STRIPS, Shape.GRID, Shape.SEGMENTS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
     loaded: list[dict[str, Any]] = []
 
     for item in raw_scenarios:
@@ -1531,7 +1531,7 @@ if __name__ == "__main__":
     doc_paths = sorted(
         p for p in docs_dir.iterdir()
         if p.is_file() and p.suffix.lower() in {".tif", ".tiff", ".png"}
-    )[:1]
+    )[:3]
 
     benchmark_dir = RESULTS_DIR / f"benchmark_{bench_type.lower()}"
     manifests_dir = benchmark_dir / "manifests"
@@ -1539,7 +1539,7 @@ if __name__ == "__main__":
     runs_dir = benchmark_dir / "runs"
     images_out_dir = benchmark_dir / "images"
 
-    ALL_SHAPES = {Shape.STRIPS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
+    ALL_SHAPES = {Shape.STRIPS, Shape.GRID, Shape.SEGMENTS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
 
     SHOW_PREVIEW = True
 
