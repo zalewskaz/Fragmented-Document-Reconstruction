@@ -1,9 +1,11 @@
 import numpy as np
 import cv2
-from models import ImageFragment
 from ortools.constraint_solver import routing_enums_pb2, pywrapcp
 from collections.abc import Callable
 from functools import partial
+
+from models import ImageFragment
+from processing import straighten_fragments, orient_fragment
 
 # ======================
 # ANCHORING HELPERS
@@ -15,27 +17,29 @@ def count_blank_columns(
     edge: str = "left",
     noise_tolerance_ratio: float = 0.05,
 ) -> tuple[int, bool]:
-    """
-    Counts contiguous blank columns starting from the chosen edge.
-    Returns (blank_count, is_fully_blank).
-    """
-    if cropped_data.shape[1] == 0: 
-        return 0, True
-    gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    if w == 0:
+    if cropped_data.shape[1] == 0:
         return 0, True
 
+    gray = cv2.cvtColor(cropped_data[:, :, :3], cv2.COLOR_BGR2GRAY)
+    alpha = cropped_data[:, :, 3] if cropped_data.shape[2] == 4 else None
+    _, w = gray.shape
     blank_count = 0
-    noise_tolerance = h * noise_tolerance_ratio
 
     for col_idx in range(w):
-        col_data = gray[:, col_idx] if edge == "left" else gray[:, w - 1 - col_idx]
+        c = col_idx if edge == "left" else w - 1 - col_idx
+        col_data = gray[:, c]
+
+        if alpha is not None:
+            col_data = col_data[alpha[:, c] > 0]
+            if col_data.size == 0:
+                blank_count += 1
+                continue
+
         col_median = np.median(col_data)
         diff = np.abs(col_data.astype(np.int32) - int(col_median))
         outliers = np.count_nonzero(diff > color_diff_threshold)
 
-        if outliers <= noise_tolerance:
+        if outliers <= col_data.size * noise_tolerance_ratio:
             blank_count += 1
         else:
             break
@@ -245,22 +249,23 @@ def _unpack_strips(assembled: list[dict]) -> list[dict]:
 # ======================
 
 def filter_by_median_height(
-    fragments_list: list[ImageFragment],
+    prepared_fragments: list[tuple[ImageFragment, np.ndarray, np.ndarray]],
     max_height_diff: int = 10,
-) -> list[ImageFragment]:
+) -> list[tuple[ImageFragment, np.ndarray, np.ndarray]]:
     """
-    Discards any strip whose height is more than `max_height_diff` pixels
-    shorter or longer than the median height.
+    Discards any (fragment, cropped_data, cropped_blurred_data) tuple whose
+    cropped/verticalized height differs from the median by more than
+    `max_height_diff` pixels.
     """
-    valid = [
-        f for f in fragments_list
-        if f.data is not None and f.data.size > 0 and f.data.shape[0] > 0
-    ]
+    valid = [item for item in prepared_fragments if item[1].shape[0] > 0]
     if not valid:
         return []
 
-    median_height = float(np.median([f.data.shape[0] for f in valid]))
-    kept = [f for f in valid if abs(f.data.shape[0] - median_height) <= max_height_diff]
+    median_height = float(np.median([item[1].shape[0] for item in valid]))
+    kept = [
+        item for item in valid
+        if abs(item[1].shape[0] - median_height) <= max_height_diff
+    ]
 
     dropped = len(valid) - len(kept)
     if dropped > 0:
@@ -283,8 +288,8 @@ def blur_fragment_preserve_alpha(
     bgr = bgra_data[:, :, :3].astype(np.float32)
     alpha = bgra_data[:, :, 3]
 
-    # Binary mask of visible pixels (1.0 where visible, 0.0 where transparent)
-    mask = (alpha > 0).astype(np.float32)
+    # mask of visible pixels: weight by opacity (the more transparent, the lower)
+    mask = alpha.astype(np.float32) / 255.0
 
     # Zero out transparent pixels so any hidden RGB noise doesn't bleed in
     weighted_bgr = bgr * mask[:, :, np.newaxis]
@@ -311,50 +316,92 @@ def is_blank_edge(edge_chain: np.ndarray, variance_threshold: float = 10.0) -> b
     return float(np.var(edge_chain)) < variance_threshold
 
 
+def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(
+        col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
+    ).flatten().astype(np.float32)
+
+
+def crop_and_verticalize(
+    fragments_list: list[ImageFragment],
+) -> list[tuple[ImageFragment, np.ndarray, np.ndarray]]:
+    """
+    Crops transparent padding on all four sides of each fragment (and its
+    alpha-safe blurred copy) and rotates any horizontal strip 90 degrees
+    clockwise so height >= width.
+    Returns a list of (fragment, cropped_data, cropped_blurred_data).
+    """
+    results: list[tuple[ImageFragment, np.ndarray, np.ndarray]] = []
+
+    for fragment in fragments_list:
+        # worked well but took a ton of time
+        # fragment, _ = orient_fragment(fragment)
+        
+        data = fragment.data
+        if data is None or data.size == 0:
+            continue
+
+        # Find visible bounds first so entirely transparent fragments are skipped before blurring
+        alpha = data[:, :, 3]
+        valid_cols = np.where(np.any(alpha > 128, axis=0))[0]
+        valid_rows = np.where(np.any(alpha > 128, axis=1))[0]
+        if len(valid_cols) == 0:
+            continue
+
+        left_col_idx, right_col_idx = valid_cols[0], valid_cols[-1]
+        up_row_idx, down_row_idx = valid_rows[0], valid_rows[-1]
+
+        # Blur before cropping so transparent padding stays zero-weighted at borders
+        blurred_data = blur_fragment_preserve_alpha(
+            data, ksize=(11, 11), sigma_x=50
+        )
+
+        # Crop both regular and blurred images on all four sides
+        cropped_data = data[up_row_idx:down_row_idx + 1, left_col_idx:right_col_idx + 1, :]
+        cropped_blurred_data = blurred_data[up_row_idx:down_row_idx + 1, left_col_idx:right_col_idx + 1, :]
+
+        # Rotate 90 degrees clockwise if width > height
+        if cropped_data.shape[1] > cropped_data.shape[0]:
+            cropped_data = cv2.rotate(cropped_data, cv2.ROTATE_90_CLOCKWISE)
+            cropped_blurred_data = cv2.rotate(cropped_blurred_data, cv2.ROTATE_90_CLOCKWISE)
+
+        results.append((fragment, cropped_data, cropped_blurred_data))
+
+    return results
+
+
 def process_fragments(
     fragments_list: list[ImageFragment],
     mgc_cols: int = 5,
     max_height_diff: int = 10,
 ) -> list[dict]:
     """
-    Pre-processes unrotated vertical strip fragments by cropping transparent
-    padding and extracting edge brightness chains, gradient extrapolations,
-    and MGC statistics.
+    Pre-processes strip fragments by:
+    1. straightening their alignment (in case of rotation at an angle != k*90)
+    2. cropping transparent padding on all four sides and rotating horizontal
+       strips 90 degrees clockwise into vertical strips (height >= width)
+    3. filtering out strips whose height deviates too far from the median
+    4. extracting edge brightness chains, gradient extrapolations, and MGC statistics.
     """
     if not fragments_list:
         return []
 
-    fragments_list = filter_by_median_height(
-        fragments_list, max_height_diff=max_height_diff
-    )
-    if not fragments_list:
+    straightened_fragments_list = straighten_fragments(fragments_list)
+    rectangle_fragments = [
+        fragment for fragment, is_rectangle in straightened_fragments_list if is_rectangle
+    ]
+    if not rectangle_fragments:
         return []
-    
-    def to_gray_chain(col_bgr: np.ndarray) -> np.ndarray:
-        return cv2.cvtColor(
-            col_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY
-        ).flatten().astype(np.float32)
+
+    prepared_fragments = crop_and_verticalize(rectangle_fragments)
+    prepared_fragments = filter_by_median_height(
+        prepared_fragments, max_height_diff=max_height_diff
+    )
+    if not prepared_fragments:
+        return []
 
     processed_fragments = []
-    for fragment in fragments_list:
-        data = fragment.data
-        blurred_data = blur_fragment_preserve_alpha(
-            fragment.data.copy(), ksize=(11, 11), sigma_x=50
-        )
-
-        # Extract the alpha channel to find the visible bounds
-        alpha = data[:, :, 3]
-        valid_cols = np.where(np.any(alpha > 0, axis=0))[0]
-        if len(valid_cols) == 0:
-            continue  # Skip entirely transparent fragments
-
-        left_col_idx = valid_cols[0]
-        right_col_idx = valid_cols[-1]
-
-        # Crop the fragment data to remove transparent side padding
-        cropped_data = data[:, left_col_idx:right_col_idx + 1, :]
-        cropped_blurred_data = blurred_data[:, left_col_idx:right_col_idx + 1, :]
-
+    for fragment, cropped_data, cropped_blurred_data in prepared_fragments:
         # Extract left and right edge pixels (ignoring alpha for matching)
         left_edge_bgr = cropped_data[:, 0, :3]
         right_edge_bgr = cropped_data[:, -1, :3]
@@ -425,7 +472,7 @@ def _best_vertical_shift_score(
     best_score = float('inf')
     best_dy = 0
 
-    for dy in range(-max_offset, max_offset + 1):
+    for dy in sorted(range(-max_offset, max_offset + 1), key=abs):
         start_l = max(0, dy)
         start_r = max(0, -dy)
         overlap = min(h1 - start_l, h2 - start_r)
@@ -600,7 +647,7 @@ def normalize_scores_ratio(raw_matrix: np.ndarray, eps: float = 1e-6) -> np.ndar
 # COMBINING PIECES INTO FINAL DOCUMENT
 # ====================================
 
-def combine_horizontal_strips(
+def combine_vertical_strips(
     strips_to_combine: list[dict],
     score_function: Callable[..., float | tuple[float, int]],
 ) -> tuple[np.ndarray, list[ImageFragment]]:
@@ -777,7 +824,7 @@ def reconstruct_append_from_side(
 ) -> tuple[np.ndarray, list[ImageFragment]]:
     """
     Anchors from 'left', 'right', or 'auto' (picks the side with the strongest
-    anchor margin, breaking ties randomly) and greedily appends remaining pieces.
+    anchor margin, in case of a tie always chooses left) and greedily appends remaining pieces.
     """
     unmatched = list(processed_fragments)
     chosen_side = choose_best_anchor_side(unmatched) if side == "auto" else side
@@ -804,7 +851,7 @@ def reconstruct_append_from_side(
         else:
             assembled.insert(0, best_candidate)
 
-    return combine_horizontal_strips(_unpack_strips(assembled), score_function=score_function)
+    return combine_vertical_strips(_unpack_strips(assembled), score_function=score_function)
 
 
 def reconstruct_append_from_both_sides(
@@ -817,7 +864,7 @@ def reconstruct_append_from_both_sides(
     assembled_left, assembled_right = extract_both_side_anchors(unmatched)
 
     if not assembled_right:
-        return combine_horizontal_strips(_unpack_strips(assembled_left), score_function=score_function)
+        return combine_vertical_strips(_unpack_strips(assembled_left), score_function=score_function)
 
     while unmatched:
         best_key = (True, float('inf'))
@@ -862,7 +909,7 @@ def reconstruct_append_from_both_sides(
         else:
             assembled_right.insert(0, best_candidate)
 
-    return combine_horizontal_strips(_unpack_strips(assembled_left + assembled_right), score_function=score_function)
+    return combine_vertical_strips(_unpack_strips(assembled_left + assembled_right), score_function=score_function)
 
 
 def reconstruct_best_matches_recursively(
@@ -904,7 +951,7 @@ def reconstruct_best_matches_recursively(
 
     remaining_blocks = list(blocks.values())
     if len(remaining_blocks) == 1:
-        return combine_horizontal_strips(remaining_blocks[0]['strips'], score_function=score_function)
+        return combine_vertical_strips(remaining_blocks[0]['strips'], score_function=score_function)
     else:
         # return reconstruct_append_from_left(remaining_blocks, score_function=score_function)
         return reconstruct_append_from_side(
@@ -944,7 +991,7 @@ def reconstruct_atsp_ortools(
     n = len(active_fragments)
     if n == 1:
         strips = active_fragments[0].get('strips', [active_fragments[0]])
-        return combine_horizontal_strips(strips, score_function=score_function)
+        return combine_vertical_strips(strips, score_function=score_function)
 
     # Node n is the dummy node representing the open ends of the image
     dummy_idx = n
@@ -958,9 +1005,9 @@ def reconstruct_atsp_ortools(
                 raw_matrix[i, j] = score_function(active_fragments[i], active_fragments[j])
 
     # optional ratio normalization (scale by 1000 to preserve float precision in int64)
-    score_matrix = (
-        normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
-    ) * 1000.0
+    raw_scores = normalize_scores_ratio(raw_matrix) if ratio_normalization else raw_matrix
+    raw_scores = np.nan_to_num(raw_scores, nan=1e8, posinf=1e8, neginf=0.0)
+    score_matrix = np.clip(raw_scores, 0.0, 1e8) * 1000.0  # caps entries at 1e11
 
     # build integer cost matrix for OR-Tools (OR-Tools requires int costs)
     cost_matrix = np.zeros((num_nodes, num_nodes), dtype=np.int64)
@@ -1049,7 +1096,7 @@ def reconstruct_atsp_ortools(
         else:
             strips_to_combine.append(block)
     
-    return combine_horizontal_strips(strips_to_combine, score_function=score_function)
+    return combine_vertical_strips(strips_to_combine, score_function=score_function)
 
 
 # ====================================
@@ -1062,7 +1109,7 @@ def run_pairwise(
     matching_algorithm: str = "greedy recursive",
     scoring_function: str = "compare edge pixels",
     use_anchor: bool = False,
-    anchor: str = "auto",
+    anchor: str = "single_side",
     blur_fraction: float = 0.5,
     scoring_norm: str = "L1",
     mgc_cols: int = 5,
@@ -1148,4 +1195,7 @@ def run_pairwise(
     reconstructed_image, reconstructed_fragments = reconstruction_function(
         processed_fragments, score_function=score_function
     )
-    return reconstructed_image, reconstructed_fragments
+
+    oriented_document, was_rotated = orient_fragment(reconstructed_image)
+
+    return oriented_document, reconstructed_fragments
