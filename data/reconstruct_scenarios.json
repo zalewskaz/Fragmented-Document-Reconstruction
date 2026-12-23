@@ -39,6 +39,68 @@
   },
   {
     "enabled": false,
+    "reconstruct_name": "Neural Network (greedy)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "placement": "Greedy"
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Neural Network (multi-start, no refinement)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "placement": "Multi-start"
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Neural Network (mutual compatibility)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "score": "Mutual compatibility"
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Neural Network (text direction)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "use_text_direction": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Neural Network (greedy, text direction)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "placement": "Greedy",
+      "use_text_direction": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Neural Network (multi-start, mutual compatibility)",
+    "supported_shapes": "ALL",
+    "reconstruct_fn": "run_rectangles",
+    "reconstruct_params": {
+      "model": "__EDGE_MODEL__",
+      "placement": "Multi-start",
+      "score": "Mutual compatibility"
+    }
+  },
+  {
+    "enabled": false,
     "reconstruct_name": "Partial EMD (default)",
     "supported_shapes": "ALL",
     "reconstruct_fn": "run_emd",
