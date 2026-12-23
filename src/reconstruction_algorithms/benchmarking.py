@@ -1524,14 +1524,14 @@ def load_reconstruct_scenarios(
 
 
 if __name__ == "__main__":
-    bench_type = "SHORT" # "LONG"
+    bench_type = "LONG" # "LONG"
 
     # Change into test images
     docs_dir = DATA_DIR / "full_docs"
     doc_paths = sorted(
         p for p in docs_dir.iterdir()
         if p.is_file() and p.suffix.lower() in {".tif", ".tiff", ".png"}
-    )[:3]
+    )[:10]
 
     benchmark_dir = RESULTS_DIR / f"benchmark_{bench_type.lower()}"
     manifests_dir = benchmark_dir / "manifests"
@@ -1541,7 +1541,7 @@ if __name__ == "__main__":
 
     ALL_SHAPES = {Shape.STRIPS, Shape.GRID, Shape.SEGMENTS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
 
-    SHOW_PREVIEW = True
+    SHOW_PREVIEW = False
 
     splitting_scenarios = [
         {
