@@ -1,15 +1,9 @@
-"""
-Automated pytest suite for pairwise_matching.py (unrotated vertical strips).
-
-Adjust `import pairwise_matching as pm` if your module lives in a package
-(e.g., `from src import pairwise_matching as pm`).
-"""
-
+import cv2
 import numpy as np
 import pytest
 
-from reconstruction_algorithms import pairwise_matching as pm
 from models import ImageFragment
+from reconstruction_algorithms import pairwise_matching as pm
 
 
 # ==========================================
@@ -84,25 +78,43 @@ def wrap_strips_as_fragments(
     strips: list[np.ndarray],
     pad_left: int = 0,
     pad_right: int = 0,
+    pad_top: int = 0,
+    pad_bottom: int = 0,
     order: list[int] | None = None,
+    rotate_indices: set[int] | None = None,
 ) -> list[ImageFragment]:
     """
-    Wraps strip arrays in ImageFragment objects, optionally adding transparent
-    side padding filled with hidden bright RGB noise to verify alpha masking.
+    Wraps strip arrays in ImageFragment objects, optionally rotating selected
+    original indices by 180 degrees and adding transparent padding filled with
+    loud hidden RGB noise to verify alpha masking.
     """
     indices = order if order is not None else list(range(len(strips)))
+    rotate_set = rotate_indices or set()
     fragments: list[ImageFragment] = []
+
     for idx in indices:
-        strip = strips[idx]
+        strip = strips[idx].copy()
+        if idx in rotate_set:
+            strip = cv2.rotate(strip, cv2.ROTATE_180)
+
         h = strip.shape[0]
         parts = []
         if pad_left > 0:
-            # Deliberately put loud BGR values under alpha=0
             parts.append(make_solid_bgra(h, pad_left, bgr=(0, 0, 255), alpha=0))
-        parts.append(strip.copy())
+        parts.append(strip)
         if pad_right > 0:
             parts.append(make_solid_bgra(h, pad_right, bgr=(255, 0, 0), alpha=0))
         padded = np.hstack(parts)
+
+        w = padded.shape[1]
+        v_parts = []
+        if pad_top > 0:
+            v_parts.append(make_solid_bgra(pad_top, w, bgr=(0, 255, 0), alpha=0))
+        v_parts.append(padded)
+        if pad_bottom > 0:
+            v_parts.append(make_solid_bgra(pad_bottom, w, bgr=(0, 255, 255), alpha=0))
+        padded = np.vstack(v_parts)
+
         fragments.append(
             ImageFragment(data=padded, original_x=0, original_y=0, rotation=0.0)
         )
@@ -129,6 +141,19 @@ def make_linear_ramp_strips(
     return processed[0], processed[1]
 
 
+def matches_ignoring_180(reconstructed: np.ndarray, doc: np.ndarray) -> bool:
+    """Checks exact equality up to a global 180-degree rotation."""
+    return np.array_equal(reconstructed, doc) or np.array_equal(
+        reconstructed, cv2.rotate(doc, cv2.ROTATE_180)
+    )
+
+
+def zero_offset_scorer(
+    _left: dict, _right: dict, return_offset: bool = False
+) -> float | tuple[float, int]:
+    return (0.0, 0) if return_offset else 0.0
+
+
 # =====================
 # 1. ANCHORING HELPERS
 # =====================
@@ -152,21 +177,31 @@ class TestCountBlankColumns:
     def test_noise_tolerance_ratio_allows_small_specks(self):
         # Height 100, 5% tolerance => up to 5 outlier pixels per column allowed
         img = make_solid_bgra(100, 10, bgr=(240, 240, 240))
-        # Columns 0..5: 4 dark pixels (<= 5 allowed -> blank)
-        img[:4, :6, :3] = 0
-        # Column 6: 6 dark pixels (> 5 allowed -> stops counting)
-        img[:6, 6, :3] = 0
+        img[:4, :6, :3] = 0  # 4 <= 5 -> blank
+        img[:6, 6, :3] = 0   # 6 > 5 -> stops counting
         assert pm.count_blank_columns(
             img, color_diff_threshold=30, edge="left", noise_tolerance_ratio=0.05
         ) == (6, False)
 
     def test_color_diff_threshold_boundary(self):
         img = make_solid_bgra(50, 8, bgr=(150, 150, 150))
-        # Half the column differs by exactly 30 (not > 30), so still blank
+        # Diff of exactly 30 is not > 30, so still blank
         img[:20, :4, :3] = 180
-        # Column 4 differs by 31 (> 30) on 20 rows (> 5% of 50), so not blank
+        # Diff of 31 (> 30) on 20/50 rows (> 5%) stops counting
         img[:20, 4, :3] = 181
         assert pm.count_blank_columns(img, color_diff_threshold=30, edge="left") == (4, False)
+
+    def test_ignores_transparent_pixels_and_columns(self):
+        img = make_solid_bgra(40, 10, bgr=(200, 200, 200), alpha=255)
+        # Fully transparent columns with hidden dark RGB still count as blank
+        img[:, :4, :3] = 0
+        img[:, :4, 3] = 0
+        # Partially transparent columns with hidden dark RGB are ignored
+        img[:20, 4:6, :3] = 0
+        img[:20, 4:6, 3] = 0
+        # Column 6 has opaque dark pixels exceeding 5% tolerance
+        img[:10, 6, :3] = 0
+        assert pm.count_blank_columns(img, edge="left") == (6, False)
 
     def test_zero_width_image_returns_zero_and_true(self):
         empty = np.zeros((20, 0, 4), dtype=np.uint8)
@@ -180,59 +215,60 @@ class TestRankAndFindAnchors:
         )
         processed = pm.process_fragments(wrap_strips_as_fragments(strips))
 
-        idx, score, is_full, is_good = pm.find_best_anchor_idx(
+        idx, score, is_full, is_good, should_rotate = pm.find_best_anchor_idx(
             processed, edge="left", min_blank_cols=5
         )
-        assert idx == 0
-        assert score == 10.0
-        assert is_full is False
-        assert is_good is True
+        assert (idx, score, is_full, is_good, should_rotate) == (0, 10.0, False, True, False)
 
-        r_idx, r_score, r_full, r_good = pm.find_best_anchor_idx(
+        r_idx, r_score, r_full, r_good, r_rot = pm.find_best_anchor_idx(
             processed, edge="right", min_blank_cols=5
         )
-        assert r_idx == 2
-        assert r_score == 8.0
-        assert r_full is False
-        assert r_good is True
+        assert (r_idx, r_score, r_full, r_good, r_rot) == (2, 8.0, False, True, False)
+
+    def test_tier1_with_rotation_selects_wider_opposite_edge(self):
+        _, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=3, left_margin=6, right_margin=12
+        )
+        processed = pm.process_fragments(wrap_strips_as_fragments(strips))
+
+        idx, score, is_full, is_good, should_rotate = pm.find_best_anchor_idx(
+            processed, edge="left", min_blank_cols=5, allow_rotation=True
+        )
+        assert (idx, score, is_full, is_good, should_rotate) == (2, 12.0, False, True, True)
 
     def test_tier2_relaxed_noise_fallback(self):
-        # Strip 0: 10% outlier pixels on first 10 cols -> fails Tier 1 (5%), passes Tier 2 (15%)
+        # 10% outlier pixels on first 10 cols -> fails Tier 1 (5%), passes Tier 2 (15%)
         noisy_margin = make_solid_bgra(100, 20, bgr=(200, 200, 200))
-        noisy_margin[:10, :10, :3] = 100  # 10/100 rows = 10% outliers, diff = 100
-        noisy_margin[:50, 10:, :3] = 0    # textured content on right half
+        noisy_margin[:10, :10, :3] = 100
+        noisy_margin[:50, 10:, :3] = 0
 
-        # Strip 1: high-contrast pattern on every column (fails both tiers)
         textured = make_solid_bgra(100, 20, bgr=(255, 255, 255))
         textured[:50, :, :3] = 0
 
         processed = pm.process_fragments(
             wrap_strips_as_fragments([textured, noisy_margin])
         )
-        idx, score, is_full, is_good = pm.find_best_anchor_idx(
+        idx, score, is_full, is_good, should_rotate = pm.find_best_anchor_idx(
             processed, edge="left", min_blank_cols=5
         )
-        assert idx == 1
-        assert score == 10.0
-        assert is_full is False
-        assert is_good is True
+        assert (idx, score, is_full, is_good, should_rotate) == (1, 10.0, False, True, False)
 
     def test_tier3_variance_fallback_when_no_blank_margins(self):
-        # Both strips have 0 blank columns in Tier 1 & Tier 2, but strip 1 has lower variance
         high_var = make_solid_bgra(60, 12, bgr=(255, 255, 255))
-        high_var[::2, :, :3] = 0  # alternating 0 and 255 -> median 127, diff >= 127, var ~16256
+        high_var[::2, :, :3] = 0  # var ~16256
 
         low_var = make_solid_bgra(60, 12, bgr=(180, 180, 180))
-        low_var[:20, :, :3] = 120  # median 180, 20/60 (33%) rows have diff 60 (>45), var 800
+        low_var[:20, :, :3] = 120  # median 180, 20/60 (33%) diff 60 (>45), var 800
 
         processed = pm.process_fragments(wrap_strips_as_fragments([high_var, low_var]))
-        idx, score, is_full, is_good = pm.find_best_anchor_idx(
+        idx, score, is_full, is_good, should_rotate = pm.find_best_anchor_idx(
             processed, edge="left", min_blank_cols=5
         )
         assert idx == 1
         assert score == pytest.approx(-800.0)
         assert is_full is False
         assert is_good is False
+        assert should_rotate is False
 
     def test_excluded_indices_and_empty_error(self):
         _, strips = make_synthetic_document(
@@ -240,7 +276,9 @@ class TestRankAndFindAnchors:
         )
         processed = pm.process_fragments(wrap_strips_as_fragments(strips))
 
-        idx, _, _, _ = pm.find_best_anchor_idx(processed, edge="left", excluded_indices={0})
+        idx, _, _, _, _ = pm.find_best_anchor_idx(
+            processed, edge="left", excluded_indices={0}
+        )
         assert idx == 1
 
         ranked, is_good = pm._rank_anchor_candidates(processed, excluded_indices={0, 1})
@@ -253,14 +291,12 @@ class TestRankAndFindAnchors:
 
 class TestChooseBestAnchorSide:
     def test_prefers_side_with_good_anchor_or_higher_score(self):
-        # Right margin wider than left margin -> picks "right"
         _, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=3, left_margin=6, right_margin=11
         )
         processed = pm.process_fragments(wrap_strips_as_fragments(strips))
         assert pm.choose_best_anchor_side(processed) == "right"
 
-        # Left margin wider than right margin -> picks "left"
         _, strips_l = make_synthetic_document(
             height=60, strip_width=24, num_strips=3, left_margin=11, right_margin=6
         )
@@ -282,7 +318,6 @@ class TestExtractAnchorChain:
             height=60, strip_width=24, num_strips=2, left_margin=10, right_margin=10
         )
 
-        # Left side: blank_strip should come first, followed by content_strips[0]
         unmatched_l = pm.process_fragments(
             wrap_strips_as_fragments([content_strips[1], content_strips[0], blank_strip])
         )
@@ -292,7 +327,6 @@ class TestExtractAnchorChain:
         assert np.array_equal(chain_l[0]["cropped_data"], blank_strip)
         assert np.array_equal(chain_l[1]["cropped_data"], content_strips[0])
 
-        # Right side: content_strips[1] should come first, followed by blank_strip on outer right
         unmatched_r = pm.process_fragments(
             wrap_strips_as_fragments([blank_strip, content_strips[0], content_strips[1]])
         )
@@ -301,6 +335,17 @@ class TestExtractAnchorChain:
         assert len(unmatched_r) == 1
         assert np.array_equal(chain_r[0]["cropped_data"], content_strips[1])
         assert np.array_equal(chain_r[1]["cropped_data"], blank_strip)
+
+    def test_rotates_upside_down_anchor_when_allowed(self):
+        _, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=2, left_margin=10, right_margin=0
+        )
+        unmatched = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[1, 0], rotate_indices={0})
+        )
+        chain = pm.extract_anchor_chain(unmatched, edge="left", allow_rotation=True)
+        assert len(chain) == 1
+        assert np.array_equal(chain[0]["cropped_data"], strips[0])
 
     def test_all_blank_pieces_terminates_cleanly(self):
         blanks = [make_solid_bgra(40, 12, bgr=(255, 255, 255)) for _ in range(3)]
@@ -322,20 +367,19 @@ class TestExtractBothSideAnchors:
         assert unmatched == []
 
     def test_resolves_single_piece_conflict_by_combined_score(self):
-        # Piece 0: 15 blank cols left, 15 blank cols right (best on BOTH sides, not fully blank)
+        # p0: 15 blank left, 15 blank right (best on both sides)
         p0 = make_solid_bgra(60, 35, bgr=(255, 255, 255))
         p0[::2, 15:20, :3] = 0
 
-        # Piece 1: 12 blank cols left, 0 blank cols right
+        # p1: 12 blank left, 0 blank right
         p1 = make_solid_bgra(60, 35, bgr=(255, 255, 255))
         p1[::2, 12:, :3] = 0
 
-        # Piece 2: 6 blank cols left, 8 blank cols right
+        # p2: 6 blank left, 8 blank right
         p2 = make_solid_bgra(60, 35, bgr=(255, 255, 255))
         p2[::2, 6:27, :3] = 0
 
-        # Option A (p0 left + p2 right) = 15 + 8 = 23
-        # Option B (p1 left + p0 right) = 12 + 15 = 27  <-- higher combined score
+        # Option A (p0 left + p2 right) = 23; Option B (p1 left + p0 right) = 27
         unmatched = pm.process_fragments(wrap_strips_as_fragments([p0, p1, p2]))
         left, right = pm.extract_both_side_anchors(unmatched)
 
@@ -344,15 +388,110 @@ class TestExtractBothSideAnchors:
         assert np.array_equal(right[0]["cropped_data"], p0)
         assert np.array_equal(unmatched[0]["cropped_data"], p2)
 
+    def test_orients_rotated_anchors_outward_when_allowed(self):
+        _, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=4, left_margin=12, right_margin=9
+        )
+        # Rotate both margin strips upside down; strip 0 has the wider margin so it becomes left
+        unmatched = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[2, 3, 1, 0], rotate_indices={0, 3})
+        )
+        left, right = pm.extract_both_side_anchors(unmatched, allow_rotation=True)
+
+        assert len(left) == 1 and len(right) == 1 and len(unmatched) == 2
+        assert np.array_equal(left[0]["cropped_data"], strips[0])
+        assert np.array_equal(right[0]["cropped_data"], strips[3])
+
 
 # =========================
 # 2. FRAGMENT PREPROCESSING
 # =========================
 
 
+class TestRotateFragment180:
+    def test_swaps_and_reverses_edges_and_is_involution(self):
+        _, strips = make_synthetic_document(height=40, strip_width=16, num_strips=1)
+        frag = pm.process_fragments(wrap_strips_as_fragments(strips))[0]
+
+        rot = pm.rotate_fragment_180(frag)
+        assert np.array_equal(rot["cropped_data"], cv2.rotate(strips[0], cv2.ROTATE_180))
+        assert np.array_equal(rot["left_chain"], frag["right_chain"][::-1])
+        assert np.array_equal(rot["right_chain"], frag["left_chain"][::-1])
+        assert np.array_equal(rot["pred_left_chain"], frag["pred_right_chain"][::-1])
+        assert np.array_equal(rot["pred_right_chain"], frag["pred_left_chain"][::-1])
+        assert rot["mgc_left_mean"] == frag["mgc_right_mean"]
+        assert rot["mgc_right_mean"] == frag["mgc_left_mean"]
+        assert rot["fragment"] is frag["fragment"]
+
+        rot2 = pm.rotate_fragment_180(rot)
+        assert np.array_equal(rot2["cropped_data"], frag["cropped_data"])
+        assert np.array_equal(rot2["left_chain"], frag["left_chain"])
+        assert np.array_equal(rot2["right_chain"], frag["right_chain"])
+
+    def test_reverses_and_rotates_nested_strips(self):
+        _, strips = make_synthetic_document(height=40, strip_width=16, num_strips=2)
+        p = pm.process_fragments(wrap_strips_as_fragments(strips))
+        block = {**p[0], "strips": [p[0], p[1]]}
+
+        rot = pm.rotate_fragment_180(block)
+        assert len(rot["strips"]) == 2
+        assert np.array_equal(
+            rot["strips"][0]["cropped_data"], cv2.rotate(strips[1], cv2.ROTATE_180)
+        )
+        assert np.array_equal(
+            rot["strips"][1]["cropped_data"], cv2.rotate(strips[0], cv2.ROTATE_180)
+        )
+
+
+class TestFilterByMedianHeight:
+    def test_filters_outliers_and_keeps_exact_boundary(self):
+        assert pm.filter_by_median_height([]) == []
+
+        def _item(h: int):
+            arr = np.zeros((h, 10, 4), dtype=np.uint8)
+            return (ImageFragment(data=arr, original_x=0, original_y=0, rotation=0.0), arr, arr)
+
+        # 0-height item is discarded before taking the median of [50, 60, 60, 70, 90] -> 60
+        items = [_item(0), _item(50), _item(60), _item(60), _item(70), _item(90)]
+        kept = pm.filter_by_median_height(items, max_height_diff=10)
+        assert [item[1].shape[0] for item in kept] == [50, 60, 60, 70]
+
+
+class TestCropAndVerticalize:
+    def test_crops_all_four_sides_and_rotates_horizontal_strips(self):
+        _, strips = make_synthetic_document(height=40, strip_width=16, num_strips=1)
+        vertical = strips[0]
+        horizontal = cv2.rotate(vertical, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+        frags = wrap_strips_as_fragments(
+            [vertical, horizontal], pad_left=3, pad_right=5, pad_top=4, pad_bottom=2
+        )
+        frags.append(
+            ImageFragment(
+                data=np.zeros((0, 0, 4), dtype=np.uint8),
+                original_x=0,
+                original_y=0,
+                rotation=0.0,
+            )
+        )
+        frags.append(
+            ImageFragment(
+                data=make_solid_bgra(20, 10, alpha=128),  # threshold is strictly > 128
+                original_x=0,
+                original_y=0,
+                rotation=0.0,
+            )
+        )
+
+        prepared = pm.crop_and_verticalize(frags)
+        assert len(prepared) == 2
+        assert np.array_equal(prepared[0][1], vertical)
+        assert np.array_equal(prepared[1][1], vertical)
+        assert prepared[0][2].shape == vertical.shape
+
+
 class TestBlurFragmentPreserveAlpha:
     def test_preserves_alpha_and_prevents_transparent_bleed(self):
-        # Left 6 cols transparent with bright red noise; right 10 cols opaque solid gray
         img = make_solid_bgra(30, 16, bgr=(120, 120, 120), alpha=255)
         img[:, :6, :3] = (0, 0, 255)
         img[:, :6, 3] = 0
@@ -361,9 +500,7 @@ class TestBlurFragmentPreserveAlpha:
 
         assert blurred.shape == img.shape
         assert blurred.dtype == img.dtype
-        # Alpha channel strictly untouched
         assert np.array_equal(blurred[:, :, 3], img[:, :, 3])
-        # Opaque uniform region stays uniform gray (no red or black halo at border)
         assert np.allclose(blurred[:, 6:, :3], 120, atol=1)
 
     def test_smooths_internal_opaque_variation(self):
@@ -396,7 +533,7 @@ class TestProcessFragments:
 
     def test_crops_transparent_padding_and_extracts_all_features(self):
         _, strips = make_synthetic_document(height=40, strip_width=16, num_strips=1)
-        frags = wrap_strips_as_fragments(strips, pad_left=5, pad_right=7)
+        frags = wrap_strips_as_fragments(strips, pad_left=5, pad_right=7, pad_top=3, pad_bottom=2)
 
         processed = pm.process_fragments(frags, mgc_cols=4)
         assert len(processed) == 1
@@ -424,7 +561,11 @@ class TestProcessFragments:
         assert item["mgc_left_var"] > 0.0
         assert item["mgc_right_var"] > 0.0
 
-    def test_single_pixel_wide_strip_handled_safely(self):
+    def test_single_pixel_wide_strip_handled_safely(self, monkeypatch):
+        # Isolate process_fragments from straighten_fragments, which drops 0-area 1px strips
+        monkeypatch.setattr(
+            pm, "straighten_fragments", lambda frags: [(f, True) for f in frags]
+        )
         thin = make_solid_bgra(30, 1, bgr=(100, 100, 100), alpha=255)
         frag = wrap_strips_as_fragments([thin], pad_left=2, pad_right=2)
         processed = pm.process_fragments(frag)
@@ -435,6 +576,15 @@ class TestProcessFragments:
         assert np.allclose(item["pred_left_chain"], item["left_chain"])
         assert np.allclose(item["pred_right_chain"], item["right_chain"])
 
+    def test_drops_strips_outside_median_height(self):
+        normal = make_solid_bgra(60, 16, bgr=(120, 120, 120))
+        outlier = make_solid_bgra(30, 16, bgr=(120, 120, 120))
+        frags = wrap_strips_as_fragments([normal, normal, normal, outlier])
+
+        processed = pm.process_fragments(frags, max_height_diff=10)
+        assert len(processed) == 3
+        assert all(p["cropped_data"].shape[0] == 60 for p in processed)
+
 
 # ====================
 # 3. SCORING FUNCTIONS
@@ -442,13 +592,17 @@ class TestProcessFragments:
 
 
 class TestScoreCompareEdgePixels:
-    def test_identical_edges_score_zero(self):
+    def test_identical_edges_score_zero_and_prefer_zero_offset(self):
         s = make_solid_bgra(30, 10, bgr=(128, 128, 128))
         p = pm.process_fragments(wrap_strips_as_fragments([s, s]))
-        assert pm.score_compare_edge_pixels(p[0], p[1], blur_weight=0.5, norm="L1") == 0.0
-        assert pm.score_compare_edge_pixels(p[0], p[1], blur_weight=0.5, norm="L2") == 0.0
+        assert pm.score_compare_edge_pixels(
+            p[0], p[1], blur_weight=0.5, norm="L1", return_offset=True
+        ) == (0.0, 0)
+        assert pm.score_compare_edge_pixels(
+            p[0], p[1], blur_weight=0.5, norm="L2", return_offset=True
+        ) == (0.0, 0)
 
-    def test_manual_l1_l2_and_blur_weight(self):
+    def test_manual_mean_l1_l2_and_blur_weight(self):
         left = {
             "right_chain": np.array([10.0, 20.0], dtype=np.float32),
             "right_chain_blurred": np.array([12.0, 18.0], dtype=np.float32),
@@ -457,33 +611,75 @@ class TestScoreCompareEdgePixels:
             "left_chain": np.array([13.0, 16.0], dtype=np.float32),
             "left_chain_blurred": np.array([12.0, 22.0], dtype=np.float32),
         }
-        # Unblurred diffs: |3|, |4| -> L1=7, L2=25
-        # Blurred diffs:   |0|, |4| -> L1=4, L2=16
-        assert pm.score_compare_edge_pixels(left, right, blur_weight=0.0, norm="L1") == pytest.approx(7.0)
-        assert pm.score_compare_edge_pixels(left, right, blur_weight=1.0, norm="L1") == pytest.approx(4.0)
-        assert pm.score_compare_edge_pixels(left, right, blur_weight=0.25, norm="L1") == pytest.approx(
-            0.25 * 4.0 + 0.75 * 7.0
+        # Unblurred diffs: |3|, |4| -> mean L1=3.5, mean L2=12.5
+        # Blurred diffs:   |0|, |4| -> mean L1=2.0, mean L2=8.0
+        assert pm.score_compare_edge_pixels(
+            left, right, blur_weight=0.0, norm="L1", max_vertical_offset=0
+        ) == pytest.approx(3.5)
+        assert pm.score_compare_edge_pixels(
+            left, right, blur_weight=1.0, norm="L1", max_vertical_offset=0
+        ) == pytest.approx(2.0)
+        assert pm.score_compare_edge_pixels(
+            left, right, blur_weight=0.25, norm="L1", max_vertical_offset=0
+        ) == pytest.approx(0.25 * 2.0 + 0.75 * 3.5)
+        assert pm.score_compare_edge_pixels(
+            left, right, blur_weight=0.5, norm="L2", max_vertical_offset=0
+        ) == pytest.approx(0.5 * 8.0 + 0.5 * 12.5)
+
+    def test_finds_positive_and_negative_vertical_offset(self):
+        base = np.array(
+            [10, 45, 190, 20, 130, 75, 250, 5, 160, 90, 210, 30, 115, 60, 240, 15],
+            dtype=np.float32,
         )
-        assert pm.score_compare_edge_pixels(left, right, blur_weight=0.5, norm="L2") == pytest.approx(
-            0.5 * 16.0 + 0.5 * 25.0
+        # Left starts matching right at dy = +3 (left[3:] == right[:-3])
+        left_pos = np.concatenate([np.array([0, 0, 0], dtype=np.float32), base[:-3]])
+        score_p, dy_p = pm.score_compare_edge_pixels(
+            {"right_chain": left_pos, "right_chain_blurred": left_pos},
+            {"left_chain": base, "left_chain_blurred": base},
+            blur_weight=0.0,
+            max_vertical_offset=5,
+            return_offset=True,
         )
+        assert score_p == pytest.approx(0.0)
+        assert dy_p == 3
+
+        # Left starts matching right at dy = -2 (left[:-2] == right[2:])
+        right_neg = np.concatenate([np.array([0, 0], dtype=np.float32), base[:-2]])
+        score_n, dy_n = pm.score_compare_edge_pixels(
+            {"right_chain": base, "right_chain_blurred": base},
+            {"left_chain": right_neg, "left_chain_blurred": right_neg},
+            blur_weight=0.0,
+            max_vertical_offset=5,
+            return_offset=True,
+        )
+        assert score_n == pytest.approx(0.0)
+        assert dy_n == -2
 
 
 class TestScoreLinearGradientExtrapolation:
     def test_perfect_linear_gradient_has_zero_unblurred_error(self):
         left, right = make_linear_ramp_strips(height=20, width=8, slope=5)
 
-        # Raw pixel comparison is non-zero because adjacent columns differ by slope=5
-        raw_l1 = pm.score_compare_edge_pixels(left, right, blur_weight=0.0, norm="L1")
-        assert raw_l1 == pytest.approx(20 * 5.0)
+        # At dy=0, adjacent columns differ by exactly slope=5
+        raw_l1_fixed = pm.score_compare_edge_pixels(
+            left, right, blur_weight=0.0, norm="L1", max_vertical_offset=0
+        )
+        assert raw_l1_fixed == pytest.approx(5.0)
 
-        # Linear gradient extrapolation predicts the seam jump exactly
+        # With vertical shifting, 10 + 2*y + 5*x aligns best at dy=+2 (|2*2 - 5| = 1)
+        raw_l1_shifted, dy = pm.score_compare_edge_pixels(
+            left, right, blur_weight=0.0, norm="L1", max_vertical_offset=5, return_offset=True
+        )
+        assert raw_l1_shifted == pytest.approx(1.0)
+        assert dy == 2
+
+        # Linear gradient extrapolation predicts the seam jump exactly at dy=0
         assert pm.score_linear_gradient_extrapolation(
-            left, right, blur_weight=0.0, norm="L1"
-        ) == pytest.approx(0.0)
+            left, right, blur_weight=0.0, norm="L1", return_offset=True
+        ) == (pytest.approx(0.0), 0)
         assert pm.score_linear_gradient_extrapolation(
-            left, right, blur_weight=0.0, norm="L2"
-        ) == pytest.approx(0.0)
+            left, right, blur_weight=0.0, norm="L2", return_offset=True
+        ) == (pytest.approx(0.0), 0)
 
     def test_true_neighbor_beats_false_neighbor(self):
         _, strips = make_synthetic_document(height=60, strip_width=24, num_strips=4)
@@ -498,7 +694,7 @@ class TestMahalanobisGradientCompatibility:
     def test_border_gradient_stats_single_col_and_flat_region(self):
         thin = make_solid_bgra(20, 1, bgr=(50, 50, 50))
         mean, var = pm.compute_border_gradient_stats(thin, edge="right", num_cols=4)
-        # Falls back to dummy gradients [-1, 0, 1] -> mean=0, sample var=1 + 1e-6
+        # Dummy gradients [-1, 0, 1] -> mean=0, sample var=1 + 1e-6
         assert mean == pytest.approx(0.0)
         assert var == pytest.approx(1.0 + 1e-6)
 
@@ -531,7 +727,6 @@ class TestNormalizeScoresRatio:
         assert out is not mat
 
     def test_distinct_best_matches_and_zero_zero_ties(self):
-        # Clear unique matches: 0->1 (cost 1), 1->2 (cost 1), 2->0 (cost 1); others cost 10
         mat = np.array([
             [0.0, 1.0, 10.0],
             [10.0, 0.0, 1.0],
@@ -539,18 +734,38 @@ class TestNormalizeScoresRatio:
         ])
         norm = pm.normalize_scores_ratio(mat, eps=0.0)
         assert np.all(np.diag(norm) == 0.0)
-        # Each best match is 1/10 in both row and col -> 0.1
         assert norm[0, 1] == pytest.approx(0.1)
         assert norm[1, 2] == pytest.approx(0.1)
         assert norm[2, 0] == pytest.approx(0.1)
-        # Non-best matches are 10/10 -> 1.0
         assert norm[0, 2] == pytest.approx(1.0)
 
-        # All-zero ambiguous matrix maps off-diagonals to 1.0 (not 0.0 or NaN)
         zeros = np.zeros((4, 4), dtype=np.float64)
         norm_zeros = pm.normalize_scores_ratio(zeros)
         off_diag = norm_zeros[~np.eye(4, dtype=bool)]
         assert np.allclose(off_diag, 1.0)
+
+    def test_respects_invalid_mask_and_falls_back_when_insufficient_finite(self):
+        mat = np.full((4, 4), 10.0)
+        # Two 2x2 blocks (simulating 2 oriented variants per fragment)
+        ids = np.array([0, 0, 1, 1])
+        invalid_mask = ids[:, None] == ids[None, :]
+        mat[invalid_mask] = 999.0
+        mat[0, 2] = 2.0
+        mat[1, 3] = 2.0
+        mat[2, 0] = 2.0
+        mat[3, 1] = 2.0
+
+        norm = pm.normalize_scores_ratio(mat, eps=0.0, invalid_mask=invalid_mask)
+        assert np.all(norm[invalid_mask] == 0.0)
+        assert norm[0, 2] == pytest.approx(0.2)
+        assert norm[0, 3] == pytest.approx(1.0)
+
+        # Row 0 has only 1 finite entry -> returns raw copy unchanged
+        too_masked = invalid_mask.copy()
+        too_masked[0, 3] = True
+        fallback = pm.normalize_scores_ratio(mat, invalid_mask=too_masked)
+        assert np.array_equal(fallback, mat)
+        assert fallback is not mat
 
 
 # ===========================================
@@ -558,21 +773,39 @@ class TestNormalizeScoresRatio:
 # ===========================================
 
 
-class TestCombineHorizontalStrips:
+class TestCombineVerticalStrips:
     def test_empty_raises_value_error(self):
         with pytest.raises(ValueError, match="cannot be empty"):
-            pm.combine_horizontal_strips([])
+            pm.combine_vertical_strips([], score_function=zero_offset_scorer)
 
     def test_combines_variable_width_strips_and_tracks_x(self):
         s0 = make_solid_bgra(20, 5, bgr=(10, 10, 10))
         s1 = make_solid_bgra(20, 12, bgr=(20, 20, 20))
         s2 = make_solid_bgra(20, 7, bgr=(30, 30, 30))
 
-        img, frags = pm.combine_horizontal_strips([s0, s1, s2])
+        strips = [{"cropped_data": s0}, {"cropped_data": s1}, {"cropped_data": s2}]
+        img, frags = pm.combine_vertical_strips(strips, score_function=zero_offset_scorer)
         assert img.shape == (20, 24, 4)
         assert np.array_equal(img, np.hstack([s0, s1, s2]))
         assert [f.original_x for f in frags] == [0, 5, 17]
         assert all(f.original_y == 0 and f.rotation == 0.0 for f in frags)
+
+    def test_applies_cumulative_vertical_offsets_and_normalizes_min_y(self):
+        s0 = {"id": 0, "cropped_data": make_solid_bgra(10, 4, bgr=(10, 0, 0))}
+        s1 = {"id": 1, "cropped_data": make_solid_bgra(10, 4, bgr=(0, 20, 0))}
+        s2 = {"id": 2, "cropped_data": make_solid_bgra(10, 4, bgr=(0, 0, 30))}
+        offsets = {(0, 1): 3, (1, 2): -5}  # raw y: [0, 3, -2] -> normalized: [2, 5, 0]
+
+        def offset_scorer(a, b, return_offset=False):
+            dy = offsets[(a["id"], b["id"])]
+            return (0.0, dy) if return_offset else 0.0
+
+        img, frags = pm.combine_vertical_strips([s0, s1, s2], score_function=offset_scorer)
+        assert img.shape == (15, 12, 4)
+        assert [(f.original_x, f.original_y) for f in frags] == [(0, 2), (4, 5), (8, 0)]
+        assert np.array_equal(img[2:12, 0:4], s0["cropped_data"])
+        assert np.array_equal(img[5:15, 4:8], s1["cropped_data"])
+        assert np.array_equal(img[0:10, 8:12], s2["cropped_data"])
 
 
 class TestBestBuddiesHelpers:
@@ -580,18 +813,20 @@ class TestBestBuddiesHelpers:
         s0 = make_solid_bgra(10, 4, bgr=(1, 1, 1))
         s1 = make_solid_bgra(10, 4, bgr=(2, 2, 2))
         s2 = make_solid_bgra(10, 4, bgr=(3, 3, 3))
-        assembled = [{"cropped_data": s0}, {"strips": [s1, s2]}]
+        assembled = [
+            {"cropped_data": s0},
+            {"strips": [{"cropped_data": s1}, {"cropped_data": s2}]},
+        ]
         unpacked = pm._unpack_strips(assembled)
         assert len(unpacked) == 3
-        assert np.array_equal(unpacked[0], s0)
-        assert np.array_equal(unpacked[1], s1)
-        assert np.array_equal(unpacked[2], s2)
+        assert np.array_equal(unpacked[0]["cropped_data"], s0)
+        assert np.array_equal(unpacked[1]["cropped_data"], s1)
+        assert np.array_equal(unpacked[2]["cropped_data"], s2)
 
     def test_build_blocks_blank_edge_protection_and_merge_best_buddies(self):
         doc, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
         )
-        # Shuffled input
         processed = pm.process_fragments(
             wrap_strips_as_fragments(strips, order=[2, 0, 3, 1])
         )
@@ -602,16 +837,39 @@ class TestBestBuddiesHelpers:
             variance_threshold=10.0,
         )
 
-        # Index 1 is original strip 0 (blank left edge) -> no block should attach to its left
-        assert all(scores[(i, 1)] == float("inf") for i in range(4) if i != 1)
-        # Index 2 is original strip 3 (blank right edge) -> no block should attach to its right
-        assert all(scores[(2, j)] == float("inf") for j in range(4) if j != 2)
+        # Index 1 is original strip 0 (blank left edge) -> nothing attaches to its left
+        assert all(scores[(i, 0, 1, 0)] == float("inf") for i in range(4) if i != 1)
+        # Index 2 is original strip 3 (blank right edge) -> nothing attaches to its right
+        assert all(scores[(2, 0, j, 0)] == float("inf") for j in range(4) if j != 2)
 
-        # Mutual best buddies should merge the entire clean document into 1 block
         pm._merge_best_buddies(blocks, scores, next_id)
         assert len(blocks) == 1
         merged_block = next(iter(blocks.values()))
         assert np.array_equal(merged_block["cropped_data"], doc)
+        assert len(merged_block["strips"]) == 4
+
+    def test_build_blocks_and_merge_best_buddies_with_rotation(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
+        )
+        processed = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[2, 0, 3, 1], rotate_indices={1, 2})
+        )
+        blocks, scores, next_id = pm._build_blocks_and_scores(
+            processed,
+            score_function=pm.score_compare_edge_pixels,
+            blank_edge_protection=True,
+            variance_threshold=10.0,
+            allow_rotation=True,
+        )
+
+        assert all(i != j for (i, _, j, _) in scores)
+        assert len(scores) == 4 * 2 * 3 * 2
+
+        pm._merge_best_buddies(blocks, scores, next_id, allow_rotation=True)
+        assert len(blocks) == 1
+        merged_block = next(iter(blocks.values()))
+        assert matches_ignoring_180(merged_block["cropped_data"], doc)
         assert len(merged_block["strips"]) == 4
 
 
@@ -644,6 +902,19 @@ class TestReconstructAppendFromSide:
         assert np.array_equal(reconstructed, doc)
         assert [f.original_x for f in frags] == [0, 24, 48, 72, 96]
 
+    def test_reconstructs_with_rotated_strips(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=9
+        )
+        processed = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[3, 1, 4, 0, 2], rotate_indices={0, 2, 4})
+        )
+        reconstructed, frags = pm.reconstruct_append_from_side(
+            processed, side="auto", allow_rotation=True
+        )
+        assert matches_ignoring_180(reconstructed, doc)
+        assert len(frags) == 5
+
     def test_single_strip(self):
         doc, strips = make_synthetic_document(height=40, strip_width=20, num_strips=1)
         processed = pm.process_fragments(wrap_strips_as_fragments(strips))
@@ -668,6 +939,19 @@ class TestReconstructAppendFromBothSides:
             blank_edge_protection=blank_edge_protection,
         )
         assert np.array_equal(reconstructed, doc)
+        assert len(frags) == 5
+
+    def test_reconstructs_with_rotated_strips(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=10
+        )
+        processed = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[2, 4, 0, 3, 1], rotate_indices={1, 3, 4})
+        )
+        reconstructed, frags = pm.reconstruct_append_from_both_sides(
+            processed, blank_edge_protection=True, allow_rotation=True
+        )
+        assert matches_ignoring_180(reconstructed, doc)
         assert len(frags) == 5
 
     def test_single_strip_returns_directly(self):
@@ -701,6 +985,22 @@ class TestReconstructBestMatchesRecursively:
         assert np.array_equal(reconstructed, doc)
         assert len(frags) == 5
 
+    def test_reconstructs_with_rotated_strips(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=10
+        )
+        processed = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[4, 2, 0, 3, 1], rotate_indices={0, 2, 3})
+        )
+        reconstructed, frags = pm.reconstruct_best_matches_recursively(
+            processed,
+            blank_edge_protection=True,
+            use_best_buddies=True,
+            allow_rotation=True,
+        )
+        assert matches_ignoring_180(reconstructed, doc)
+        assert len(frags) == 5
+
     def test_reconstructs_without_blank_edge_protection_on_full_bleed_doc(self):
         doc, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=5, left_margin=0, right_margin=0
@@ -715,7 +1015,6 @@ class TestReconstructBestMatchesRecursively:
         assert np.array_equal(reconstructed, doc)
 
     def test_fallback_when_blank_gutter_leaves_multiple_blocks(self):
-        # Insert an all-white gutter strip so blank_edge_protection cannot merge all blocks greedily
         _, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=3, left_margin=10, right_margin=10
         )
@@ -745,7 +1044,6 @@ class TestReconstructAtspOrtools:
             wrap_strips_as_fragments(strips, order=[3, 0, 4, 2, 1])
         )
 
-        # time_limit_seconds=1 keeps tests fast (GLS runs until time limit)
         reconstructed, frags = pm.reconstruct_atsp_ortools(
             processed,
             time_limit_seconds=1,
@@ -756,6 +1054,23 @@ class TestReconstructAtspOrtools:
         )
         assert np.array_equal(reconstructed, doc)
         assert len(frags) == 5
+
+    def test_reconstructs_with_rotated_strips(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
+        )
+        processed = pm.process_fragments(
+            wrap_strips_as_fragments(strips, order=[2, 0, 3, 1], rotate_indices={0, 2})
+        )
+        reconstructed, frags = pm.reconstruct_atsp_ortools(
+            processed,
+            time_limit_seconds=1,
+            use_anchor=True,
+            blank_edge_protection=True,
+            allow_rotation=True,
+        )
+        assert matches_ignoring_180(reconstructed, doc)
+        assert len(frags) == 4
 
     def test_reconstructs_full_bleed_doc_unanchored_without_blank_protection(self):
         doc, strips = make_synthetic_document(
@@ -816,8 +1131,13 @@ class TestReconstructAtspOrtools:
 
 
 class TestRunPairwise:
-    def test_empty_or_all_transparent_returns_none(self):
-        assert pm.run_pairwise([]) is None
+    @pytest.fixture(autouse=True)
+    def _stub_orient_fragment(self, monkeypatch):
+        """Avoids slow/text-dependent orientation guessing on synthetic sine-wave docs."""
+        monkeypatch.setattr(pm, "orient_fragment", lambda frag: (frag, False))
+
+    def test_empty_or_all_transparent_returns_none_tuple(self):
+        assert pm.run_pairwise([]) == (None, [])
 
         transparent = ImageFragment(
             data=make_solid_bgra(20, 10, alpha=0),
@@ -825,7 +1145,7 @@ class TestRunPairwise:
             original_y=0,
             rotation=0.0,
         )
-        assert pm.run_pairwise([transparent]) is None
+        assert pm.run_pairwise([transparent]) == (None, [])
 
     @pytest.mark.parametrize(
         "scoring_function",
@@ -846,16 +1166,15 @@ class TestRunPairwise:
             strips, pad_left=4, pad_right=6, order=[4, 1, 3, 0, 2]
         )
 
-        result = pm.run_pairwise(
+        reconstructed, out_frags = pm.run_pairwise(
             frags,
             matching_algorithm="greedy recursive",
             scoring_function=scoring_function,
             scoring_norm=scoring_norm,
             blank_edge_protection=True,
         )
-        assert result is not None
-        reconstructed, out_frags = result
-        assert np.array_equal(reconstructed, doc)
+        assert reconstructed is not None
+        assert matches_ignoring_180(reconstructed, doc)
         assert len(out_frags) == 5
 
     def test_append_to_anchor_both_sides_pipeline(self):
@@ -863,22 +1182,25 @@ class TestRunPairwise:
             height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=10
         )
         frags = wrap_strips_as_fragments(
-            strips, pad_left=3, pad_right=3, order=[2, 4, 1, 0, 3]
+            strips, pad_left=3, pad_right=3, order=[2, 4, 1, 0, 3], rotate_indices={1, 4}
         )
 
-        reconstructed, _ = pm.run_pairwise(
+        reconstructed, out_frags = pm.run_pairwise(
             frags,
             matching_algorithm="append to anchor",
             anchor="both",
             blank_edge_protection=True,
         )
-        assert np.array_equal(reconstructed, doc)
+        assert matches_ignoring_180(reconstructed, doc)
+        assert len(out_frags) == 5
 
     def test_atsp_pipeline_end_to_end(self):
         doc, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
         )
-        frags = wrap_strips_as_fragments(strips, pad_left=2, pad_right=2, order=[3, 1, 0, 2])
+        frags = wrap_strips_as_fragments(
+            strips, pad_left=2, pad_right=2, order=[3, 1, 0, 2], rotate_indices={0, 2}
+        )
 
         reconstructed, out_frags = pm.run_pairwise(
             frags,
@@ -886,8 +1208,48 @@ class TestRunPairwise:
             use_anchor=True,
             blank_edge_protection=True,
         )
-        assert np.array_equal(reconstructed, doc)
+        assert matches_ignoring_180(reconstructed, doc)
         assert len(out_frags) == 4
+
+    def test_allow_rotation_false_keeps_upright_orientation(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=4, left_margin=10, right_margin=10
+        )
+        # Rightmost strip appears before strip 0, so allow_rotation=True would flip on tie
+        frags = wrap_strips_as_fragments(strips, order=[3, 1, 0, 2])
+
+        reconstructed, _ = pm.run_pairwise(
+            frags,
+            matching_algorithm="append to anchor",
+            anchor="both",
+            allow_rotation=False,
+        )
+        assert np.array_equal(reconstructed, doc)
+
+    def test_delegates_final_orientation_to_orient_fragment(self, monkeypatch):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=3, left_margin=10, right_margin=10
+        )
+        frags = wrap_strips_as_fragments(strips, order=[2, 0, 1])
+        called = False
+
+        def flip_180(frag: ImageFragment):
+            nonlocal called
+            called = True
+            return (
+                ImageFragment(
+                    data=cv2.rotate(frag.data, cv2.ROTATE_180),
+                    original_x=0,
+                    original_y=0,
+                    rotation=180.0,
+                ),
+                True,
+            )
+
+        monkeypatch.setattr(pm, "orient_fragment", flip_180)
+        reconstructed, _ = pm.run_pairwise(frags, allow_rotation=False)
+        assert called is True
+        assert np.array_equal(reconstructed, cv2.rotate(doc, cv2.ROTATE_180))
 
     def test_atsp_ends_at_once_after_stop(self):
         _, strips = make_synthetic_document(
@@ -895,7 +1257,9 @@ class TestRunPairwise:
         )
         frags = wrap_strips_as_fragments(strips, pad_left=2, pad_right=2, order=[3, 1, 0, 2])
 
-        assert pm.run_pairwise(frags, matching_algorithm="atsp", stop_callback=lambda: True) == (None, [])
+        assert pm.run_pairwise(
+            frags, matching_algorithm="atsp", stop_callback=lambda: True
+        ) == (None, [])
 
     def test_unknown_algorithm_and_scoring_fall_back_gracefully(self, capsys):
         doc, strips = make_synthetic_document(
@@ -911,16 +1275,14 @@ class TestRunPairwise:
         captured = capsys.readouterr()
         assert "Unknown matching algorithm" in captured.out
         assert "Unknown scoring function" in captured.out
-        assert np.array_equal(reconstructed, doc)
+        assert matches_ignoring_180(reconstructed, doc)
 
     def test_append_to_anchor_single_side_respects_left_margin_only(self):
-        # Document with ONLY a left margin (right edge has no margin)
         doc, strips = make_synthetic_document(
             height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=0
         )
         frags = wrap_strips_as_fragments(strips, order=[3, 1, 4, 0, 2])
 
-        # Default anchor="left" should anchor from left (or "single_side" should pass side="auto")
         reconstructed, _ = pm.run_pairwise(
             frags,
             matching_algorithm="append to anchor",
