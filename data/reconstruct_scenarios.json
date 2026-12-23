@@ -2,7 +2,9 @@
   {
     "enabled": false,
     "reconstruct_name": "Pairwise MGC+ATSP",
-    "supported_shapes": ["STRIPS"],
+    "supported_shapes": [
+      "STRIPS"
+    ],
     "reconstruct_fn": "run_pairwise",
     "reconstruct_params": {
       "matching_algorithm": "atsp",
@@ -16,7 +18,9 @@
   {
     "enabled": false,
     "reconstruct_name": "Pairwise compare_edge_pixels+greedy_recursive",
-    "supported_shapes": ["STRIPS"],
+    "supported_shapes": [
+      "STRIPS"
+    ],
     "reconstruct_fn": "run_pairwise",
     "reconstruct_params": {
       "matching_algorithm": "greedy recursive",
@@ -26,6 +30,211 @@
       "blank_edge_protection": true,
       "ratio_normalization": false,
       "use_best_buddies": false
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise LGE+ATSP (BB + ratio)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "atsp",
+      "scoring_function": "linear gradient extrapolation",
+      "blur_fraction": 0.25,
+      "scoring_norm": "L1",
+      "use_anchor": false,
+      "blank_edge_protection": true,
+      "variance_threshold": 10.0,
+      "ratio_normalization": true,
+      "use_best_buddies": true,
+      "max_height_diff": 10,
+      "max_vertical_offset": 5,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise MGC+ATSP (anchored + noisy scan)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "atsp",
+      "scoring_function": "mahalanobis gradient compatibility",
+      "mgc_cols": 12,
+      "use_anchor": true,
+      "blank_edge_protection": true,
+      "variance_threshold": 50.0,
+      "ratio_normalization": true,
+      "use_best_buddies": true,
+      "max_height_diff": 25,
+      "max_vertical_offset": 10,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise MGC+greedy (narrow strips, no blank prot)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "greedy recursive",
+      "scoring_function": "mahalanobis gradient compatibility",
+      "mgc_cols": 3,
+      "blank_edge_protection": false,
+      "ratio_normalization": true,
+      "use_best_buddies": false,
+      "max_height_diff": 15,
+      "max_vertical_offset": 5,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise pixel+ATSP (sharp L2 / crisp digital)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "atsp",
+      "scoring_function": "compare edge pixels",
+      "blur_fraction": 0.0,
+      "scoring_norm": "L2",
+      "use_anchor": false,
+      "blank_edge_protection": true,
+      "variance_threshold": 2.0,
+      "ratio_normalization": false,
+      "use_best_buddies": false,
+      "max_height_diff": 3,
+      "max_vertical_offset": 0,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise pixel+ATSP (high blur / damaged seams)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "atsp",
+      "scoring_function": "compare edge pixels",
+      "blur_fraction": 0.9,
+      "scoring_norm": "L1",
+      "use_anchor": true,
+      "blank_edge_protection": true,
+      "variance_threshold": 35.0,
+      "ratio_normalization": false,
+      "use_best_buddies": false,
+      "max_height_diff": 35,
+      "max_vertical_offset": 15,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise LGE+greedy (sharp L2 + BB / graphics)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "greedy recursive",
+      "scoring_function": "linear gradient extrapolation",
+      "blur_fraction": 0.0,
+      "scoring_norm": "L2",
+      "blank_edge_protection": false,
+      "ratio_normalization": false,
+      "use_best_buddies": true,
+      "max_height_diff": 10,
+      "max_vertical_offset": 2,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise LGE+greedy (heavy blur + ratio / soft scans)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "greedy recursive",
+      "scoring_function": "linear gradient extrapolation",
+      "blur_fraction": 0.8,
+      "scoring_norm": "L1",
+      "blank_edge_protection": true,
+      "variance_threshold": 40.0,
+      "ratio_normalization": true,
+      "use_best_buddies": false,
+      "max_height_diff": 30,
+      "max_vertical_offset": 12,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise pixel+greedy (BB + ratio, no rotation)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "greedy recursive",
+      "scoring_function": "compare edge pixels",
+      "blur_fraction": 0.2,
+      "scoring_norm": "L2",
+      "blank_edge_protection": true,
+      "variance_threshold": 10.0,
+      "ratio_normalization": true,
+      "use_best_buddies": true,
+      "max_height_diff": 10,
+      "max_vertical_offset": 3,
+      "allow_rotation": false
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise LGE+anchor_both (strong margins)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "append to anchor",
+      "anchor": "both",
+      "scoring_function": "linear gradient extrapolation",
+      "blur_fraction": 0.5,
+      "scoring_norm": "L1",
+      "blank_edge_protection": true,
+      "variance_threshold": 20.0,
+      "max_height_diff": 15,
+      "max_vertical_offset": 6,
+      "allow_rotation": true
+    }
+  },
+  {
+    "enabled": false,
+    "reconstruct_name": "Pairwise MGC+anchor_single (fast baseline)",
+    "supported_shapes": [
+      "STRIPS"
+    ],
+    "reconstruct_fn": "run_pairwise",
+    "reconstruct_params": {
+      "matching_algorithm": "append to anchor",
+      "anchor": "single_side",
+      "scoring_function": "mahalanobis gradient compatibility",
+      "mgc_cols": 5,
+      "max_height_diff": 20,
+      "max_vertical_offset": 5,
+      "allow_rotation": true
     }
   },
   {
@@ -369,5 +578,5 @@
       "w_cycle": 9000.0,
       "w_ink_match": 200.0
     }
-  }  
+  }
 ]
