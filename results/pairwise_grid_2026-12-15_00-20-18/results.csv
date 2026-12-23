@@ -1,0 +1,25 @@
+doc_id,strips_n,orig_frags,ext_frags,extract_time_s,reconstruct_time_s,ocr_edit_dist,ocr_cer,status,error,matching_algorithm,scoring_function,use_anchor,anchor,blur_fraction,scoring_norm,mgc_cols,blank_edge_protection,variance_threshold,ratio_normalization,use_best_buddies,max_height_diff,max_vertical_offset
+0000009966,5,5,5,0.174,0.279,809,0.4294,ok,,greedy recursive,compare edge pixels,,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,0.167,809,0.4294,ok,,greedy recursive,linear gradient extrapolation,,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,0.177,14,0.0074,ok,,greedy recursive,mahalanobis gradient compatibility,,,,,5,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,5.232,809,0.4294,ok,,atsp,compare edge pixels,False,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,5.168,809,0.4294,ok,,atsp,linear gradient extrapolation,False,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,5.181,14,0.0074,ok,,atsp,mahalanobis gradient compatibility,False,,,,5,True,10.0,False,False,10,5
+0000009966,5,5,5,0.174,0.458,14,0.0074,ok,,append to anchor,compare edge pixels,,single_side,0.5,L1,,,,,,10,5
+0000009966,5,5,5,0.174,0.253,14,0.0074,ok,,append to anchor,compare edge pixels,,both,0.5,L1,,True,10.0,,,10,5
+0000009966,5,5,5,0.174,0.521,14,0.0074,ok,,append to anchor,linear gradient extrapolation,,single_side,0.5,L1,,,,,,10,5
+0000009966,5,5,5,0.174,0.288,14,0.0074,ok,,append to anchor,linear gradient extrapolation,,both,0.5,L1,,True,10.0,,,10,5
+0000009966,5,5,5,0.174,0.39,640,0.3397,ok,,append to anchor,mahalanobis gradient compatibility,,single_side,,,5,,,,,10,5
+0000009966,5,5,5,0.174,0.379,14,0.0074,ok,,append to anchor,mahalanobis gradient compatibility,,both,,,5,True,10.0,,,10,5
+0000009966,15,15,15,0.518,0.598,673,0.3572,ok,,greedy recursive,compare edge pixels,,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,0.556,193,0.1024,ok,,greedy recursive,linear gradient extrapolation,,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,0.26,753,0.3997,ok,,greedy recursive,mahalanobis gradient compatibility,,,,,5,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,5.247,673,0.3572,ok,,atsp,compare edge pixels,False,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,5.248,193,0.1024,ok,,atsp,linear gradient extrapolation,False,,0.5,L1,,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,5.299,33,0.0175,ok,,atsp,mahalanobis gradient compatibility,False,,,,5,True,10.0,False,False,10,5
+0000009966,15,15,15,0.518,0.267,649,0.3445,ok,,append to anchor,compare edge pixels,,single_side,0.5,L1,,,,,,10,5
+0000009966,15,15,15,0.518,0.336,545,0.2893,ok,,append to anchor,compare edge pixels,,both,0.5,L1,,True,10.0,,,10,5
+0000009966,15,15,15,0.518,0.282,646,0.3429,ok,,append to anchor,linear gradient extrapolation,,single_side,0.5,L1,,,,,,10,5
+0000009966,15,15,15,0.518,0.317,811,0.4305,ok,,append to anchor,linear gradient extrapolation,,both,0.5,L1,,True,10.0,,,10,5
+0000009966,15,15,15,0.518,0.29,954,0.5064,ok,,append to anchor,mahalanobis gradient compatibility,,single_side,,,5,,,,,10,5
+0000009966,15,15,15,0.518,0.354,1026,0.5446,ok,,append to anchor,mahalanobis gradient compatibility,,both,,,5,True,10.0,,,10,5
