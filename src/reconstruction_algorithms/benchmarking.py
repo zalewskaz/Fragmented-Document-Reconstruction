@@ -1555,6 +1555,12 @@ if __name__ == "__main__":
             "rotation_option": RotationOption.ROTATION_RANDOM.value,
         },
         {
+            "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
+            "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 4,
+                                 "even_width": True, "equal_segments": True},
+            "rotation_option": RotationOption.NO_ROTATION.value,
+        },
+        {
             "splitting_method": SplittingMethod.VORONOI_POLYGONS,
             "splitting_params": {"points_n": 6},
             "rotation_option": RotationOption.NO_ROTATION.value,
