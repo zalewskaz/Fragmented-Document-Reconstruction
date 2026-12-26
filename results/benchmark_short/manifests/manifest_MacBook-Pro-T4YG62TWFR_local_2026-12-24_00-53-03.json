@@ -1,0 +1,272 @@
+[
+  {
+    "cut_id": "0000009966__RANDOM_VERTICAL__8401e756",
+    "doc_id": "0000009966",
+    "image_path": "data/full_docs/0000009966.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000009966__RANDOM_VERTICAL__8401e756.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000009966__RANDOM_VERTICAL__8401e756_gt.npz",
+    "split_method": "Random vertical strips",
+    "split_method_name": "RANDOM_VERTICAL",
+    "split_params": {
+      "strips_vertical_n": 8
+    },
+    "split_params_str": "strips_vertical_n=8",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 8
+  },
+  {
+    "cut_id": "0000009966__RANDOM_RECTANGLES__56cdd8b0",
+    "doc_id": "0000009966",
+    "image_path": "data/full_docs/0000009966.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000009966__RANDOM_RECTANGLES__56cdd8b0.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000009966__RANDOM_RECTANGLES__56cdd8b0_gt.npz",
+    "split_method": "Random rectangle pieces",
+    "split_method_name": "RANDOM_RECTANGLES",
+    "split_params": {
+      "strips_vertical_n": 2,
+      "strips_horizontal_n": 3
+    },
+    "split_params_str": "strips_horizontal_n=3, strips_vertical_n=2",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000009966__SEGMENTED_STRIPS__c3fa838b",
+    "doc_id": "0000009966",
+    "image_path": "data/full_docs/0000009966.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000009966__SEGMENTED_STRIPS__c3fa838b.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000009966__SEGMENTED_STRIPS__c3fa838b_gt.npz",
+    "split_method": "Segmented strips",
+    "split_method_name": "SEGMENTED_STRIPS",
+    "split_params": {
+      "strips_vertical_n": 4,
+      "strips_horizontal_n": 4,
+      "even_width": true,
+      "equal_segments": true
+    },
+    "split_params_str": "equal_segments=True, even_width=True, strips_horizontal_n=4, strips_vertical_n=4",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 16
+  },
+  {
+    "cut_id": "0000009966__VORONOI_POLYGONS__f3414db5",
+    "doc_id": "0000009966",
+    "image_path": "data/full_docs/0000009966.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000009966__VORONOI_POLYGONS__f3414db5.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000009966__VORONOI_POLYGONS__f3414db5_gt.npz",
+    "split_method": "Voronoi polygons",
+    "split_method_name": "VORONOI_POLYGONS",
+    "split_params": {
+      "points_n": 6
+    },
+    "split_params_str": "points_n=6",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000009966__BEZIER_CURVES__dce68c82",
+    "doc_id": "0000009966",
+    "image_path": "data/full_docs/0000009966.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000009966__BEZIER_CURVES__dce68c82.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000009966__BEZIER_CURVES__dce68c82_gt.npz",
+    "split_method": "Bezier curves",
+    "split_method_name": "BEZIER_CURVES",
+    "split_params": {
+      "lines_n": 2,
+      "points_k": 1
+    },
+    "split_params_str": "lines_n=2, points_k=1",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 4
+  },
+  {
+    "cut_id": "0000018957__RANDOM_VERTICAL__5a34b433",
+    "doc_id": "0000018957",
+    "image_path": "data/full_docs/0000018957.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000018957__RANDOM_VERTICAL__5a34b433.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000018957__RANDOM_VERTICAL__5a34b433_gt.npz",
+    "split_method": "Random vertical strips",
+    "split_method_name": "RANDOM_VERTICAL",
+    "split_params": {
+      "strips_vertical_n": 8
+    },
+    "split_params_str": "strips_vertical_n=8",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 8
+  },
+  {
+    "cut_id": "0000018957__RANDOM_RECTANGLES__0de159c4",
+    "doc_id": "0000018957",
+    "image_path": "data/full_docs/0000018957.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000018957__RANDOM_RECTANGLES__0de159c4.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000018957__RANDOM_RECTANGLES__0de159c4_gt.npz",
+    "split_method": "Random rectangle pieces",
+    "split_method_name": "RANDOM_RECTANGLES",
+    "split_params": {
+      "strips_vertical_n": 2,
+      "strips_horizontal_n": 3
+    },
+    "split_params_str": "strips_horizontal_n=3, strips_vertical_n=2",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000018957__SEGMENTED_STRIPS__3c15ba87",
+    "doc_id": "0000018957",
+    "image_path": "data/full_docs/0000018957.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000018957__SEGMENTED_STRIPS__3c15ba87.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000018957__SEGMENTED_STRIPS__3c15ba87_gt.npz",
+    "split_method": "Segmented strips",
+    "split_method_name": "SEGMENTED_STRIPS",
+    "split_params": {
+      "strips_vertical_n": 4,
+      "strips_horizontal_n": 4,
+      "even_width": true,
+      "equal_segments": true
+    },
+    "split_params_str": "equal_segments=True, even_width=True, strips_horizontal_n=4, strips_vertical_n=4",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 16
+  },
+  {
+    "cut_id": "0000018957__VORONOI_POLYGONS__d476c0be",
+    "doc_id": "0000018957",
+    "image_path": "data/full_docs/0000018957.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000018957__VORONOI_POLYGONS__d476c0be.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000018957__VORONOI_POLYGONS__d476c0be_gt.npz",
+    "split_method": "Voronoi polygons",
+    "split_method_name": "VORONOI_POLYGONS",
+    "split_params": {
+      "points_n": 6
+    },
+    "split_params_str": "points_n=6",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000018957__BEZIER_CURVES__7dbe263f",
+    "doc_id": "0000018957",
+    "image_path": "data/full_docs/0000018957.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000018957__BEZIER_CURVES__7dbe263f.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000018957__BEZIER_CURVES__7dbe263f_gt.npz",
+    "split_method": "Bezier curves",
+    "split_method_name": "BEZIER_CURVES",
+    "split_params": {
+      "lines_n": 2,
+      "points_k": 1
+    },
+    "split_params_str": "lines_n=2, points_k=1",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 4
+  },
+  {
+    "cut_id": "0000093958__RANDOM_VERTICAL__93985819",
+    "doc_id": "0000093958",
+    "image_path": "data/full_docs/0000093958.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000093958__RANDOM_VERTICAL__93985819.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000093958__RANDOM_VERTICAL__93985819_gt.npz",
+    "split_method": "Random vertical strips",
+    "split_method_name": "RANDOM_VERTICAL",
+    "split_params": {
+      "strips_vertical_n": 8
+    },
+    "split_params_str": "strips_vertical_n=8",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 8
+  },
+  {
+    "cut_id": "0000093958__RANDOM_RECTANGLES__9ca3db98",
+    "doc_id": "0000093958",
+    "image_path": "data/full_docs/0000093958.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000093958__RANDOM_RECTANGLES__9ca3db98.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000093958__RANDOM_RECTANGLES__9ca3db98_gt.npz",
+    "split_method": "Random rectangle pieces",
+    "split_method_name": "RANDOM_RECTANGLES",
+    "split_params": {
+      "strips_vertical_n": 2,
+      "strips_horizontal_n": 3
+    },
+    "split_params_str": "strips_horizontal_n=3, strips_vertical_n=2",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000093958__SEGMENTED_STRIPS__3ee9d9cf",
+    "doc_id": "0000093958",
+    "image_path": "data/full_docs/0000093958.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000093958__SEGMENTED_STRIPS__3ee9d9cf.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000093958__SEGMENTED_STRIPS__3ee9d9cf_gt.npz",
+    "split_method": "Segmented strips",
+    "split_method_name": "SEGMENTED_STRIPS",
+    "split_params": {
+      "strips_vertical_n": 4,
+      "strips_horizontal_n": 4,
+      "even_width": true,
+      "equal_segments": true
+    },
+    "split_params_str": "equal_segments=True, even_width=True, strips_horizontal_n=4, strips_vertical_n=4",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 16
+  },
+  {
+    "cut_id": "0000093958__VORONOI_POLYGONS__e97002eb",
+    "doc_id": "0000093958",
+    "image_path": "data/full_docs/0000093958.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000093958__VORONOI_POLYGONS__e97002eb.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000093958__VORONOI_POLYGONS__e97002eb_gt.npz",
+    "split_method": "Voronoi polygons",
+    "split_method_name": "VORONOI_POLYGONS",
+    "split_params": {
+      "points_n": 6
+    },
+    "split_params_str": "points_n=6",
+    "rotation_opt": "No rotation",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 6
+  },
+  {
+    "cut_id": "0000093958__BEZIER_CURVES__f2c3c950",
+    "doc_id": "0000093958",
+    "image_path": "data/full_docs/0000093958.tif",
+    "cut_image_path": "results/benchmark_short/cuts/0000093958__BEZIER_CURVES__f2c3c950.png",
+    "gt_fragments_path": "results/benchmark_short/cuts/0000093958__BEZIER_CURVES__f2c3c950_gt.npz",
+    "split_method": "Bezier curves",
+    "split_method_name": "BEZIER_CURVES",
+    "split_params": {
+      "lines_n": 2,
+      "points_k": 1
+    },
+    "split_params_str": "lines_n=2, points_k=1",
+    "rotation_opt": "Rotate randomly",
+    "edge_pixel_opt": "Non-random",
+    "seed": 42,
+    "n_orig_frags": 4
+  }
+]
