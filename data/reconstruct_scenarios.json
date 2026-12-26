@@ -393,9 +393,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (default)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": false,
@@ -419,9 +419,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (Funkhouser pre-matching)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": true,
@@ -446,9 +446,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (Fast)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": true,
@@ -473,9 +473,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (high precision)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": false,
@@ -499,9 +499,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (text & compactness focused)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": true,
@@ -526,9 +526,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (curves & small pieces)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": true,
@@ -553,9 +553,9 @@
     }
   },
   {
-    "enabled": false,
+    "enabled": true,
     "reconstruct_name": "Evolutionary GA (high exploration / sparse text)",
-    "supported_shapes": "ALL",
+    "supported_shapes": ["POLYGONS", "CURVES"],
     "reconstruct_fn": "run_evolution_cluster",
     "reconstruct_params": {
       "funkhouser": true,
