@@ -1454,7 +1454,7 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
     cut_hash = entry["cut_id"].rsplit("__", 1)[-1]  # e.g. "a3f91c02"
     split_name = entry.get("split_method_name", entry["split_method"])
     label = f"W{slot:02d} {entry['doc_id'][:10]} {split_name[:12]} #{cut_hash[:6]} | {rec_name}"
-    PROGRESS_STEP_PCT = 5
+    PROGRESS_STEP_PCT = 0.1
     last_pct = 0
     last_msg = ""
 
@@ -1857,7 +1857,7 @@ if __name__ == "__main__":
     SHOW_PREVIEW = False
 
     # Tune based on physical cores and RAM (e.g., 6 for a 6C/12T CPU, 8-10 for 12 physical cores, 1 for exact timing)
-    MAX_WORKERS = max(1, (os.cpu_count() or 4) - 2)
+    MAX_WORKERS = max(1, os.cpu_count() - 3)
 
     # splitting_scenarios = [
     #     {
