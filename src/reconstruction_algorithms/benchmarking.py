@@ -10,6 +10,8 @@ os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
 from pathlib import Path
 import sys
+import inspect
+import threading
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT_DIR / "data"
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
+import multiprocessing as mp
 import random
 import re
 import socket
@@ -54,10 +57,12 @@ from rapidfuzz.distance import Levenshtein
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
+from tqdm import tqdm
 
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
 _WORKER_EDGE_MODEL: Any | None = None
+_WORKER_PROGRESS_QUEUE: Any | None = None
 
 
 def _imread_unicode(path: Path, flags: int = cv2.IMREAD_UNCHANGED) -> np.ndarray | None:
@@ -649,19 +654,31 @@ def evaluate_reconstruction(
     reconstruct_params: dict[str, Any] | None = None,
     w_loc: float = 1.0,
     w_rot: float = 2.0,
+    progress_callback: Callable[[float, str], None] | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Runs a single reconstruction algorithm on a prepared case and computes metrics."""
     random.seed(case.seed)
     np.random.seed(case.seed)
 
     reconstruct_params = reconstruct_params or {}
+    call_params = dict(reconstruct_params)
+    if progress_callback is not None:
+        sig = inspect.signature(reconstruct_fn)
+        if "progress_callback" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            call_params["progress_callback"] = progress_callback
+    
     height, width = case.image.shape[:2]
 
     t_rec_start = time.perf_counter()
     reconstructed_image, reconstructed_fragments = reconstruct_fn(
-        list(case.extracted_fragments), **reconstruct_params
+        list(case.extracted_fragments), **call_params
     )
     reconstruct_time_s = time.perf_counter() - t_rec_start
+
+    if progress_callback is not None:
+        progress_callback(1.0, "Scoring & OCR...")
 
     max_loc_err = 0.5 * math.hypot(width, height)
     pose_metrics = full_location_and_rotation(
@@ -1396,9 +1413,13 @@ def _load_default_edge_model() -> Any:
     return load_edge_model(EDGE_WEIGHTS_PATH, device)
 
 
-def _worker_init(needs_edge_model: bool) -> None:
-    """Initializes each worker process with single-threaded libraries and optional edge model."""
-    global _WORKER_EDGE_MODEL
+def _worker_init(
+    needs_edge_model: bool,
+    slot_queue: Any | None = None,
+    progress_queue: Any | None = None,
+) -> None:
+    """Initializes each worker process with single-threaded libraries, a fixed slot, and optional edge model."""
+    global _WORKER_EDGE_MODEL, _WORKER_PROGRESS_QUEUE
     cv2.setNumThreads(1)
     try:
         import torch
@@ -1406,6 +1427,13 @@ def _worker_init(needs_edge_model: bool) -> None:
         torch.set_num_interop_threads(1)
     except ImportError:
         pass
+
+    if slot_queue is not None:
+        os.environ["WORKER_SLOT"] = str(slot_queue.get())
+    if progress_queue is not None:
+        _WORKER_PROGRESS_QUEUE = progress_queue
+        # Prevent stray worker tqdm bars from colliding with the main process display
+        os.environ["TQDM_DISABLE"] = "1"
 
     if needs_edge_model:
         _WORKER_EDGE_MODEL = _load_default_edge_model()
@@ -1422,6 +1450,28 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
     if params.get("model") == "__EDGE_MODEL__":
         params["model"] = _WORKER_EDGE_MODEL
 
+    slot = int(os.environ.get("WORKER_SLOT", "0"))
+    label = f"W{slot:02d} {entry['doc_id'][:12]} | {rec_name[:9]}"
+    last_emit = 0.0
+    last_msg = ""
+
+    def _emit(event: str, frac: float = 0.0, msg: str = "") -> None:
+        if _WORKER_PROGRESS_QUEUE is not None and slot > 0:
+            try:
+                _WORKER_PROGRESS_QUEUE.put((event, slot, label, frac, msg))
+            except Exception:
+                pass
+
+    def _progress_cb(frac: float, msg: str = "") -> None:
+        nonlocal last_emit, last_msg
+        now = time.monotonic()
+        if now - last_emit >= 0.25 or msg != last_msg or frac >= 1.0:
+            last_emit = now
+            last_msg = msg
+            _emit("update", frac, msg)
+
+    _emit("start", 0.0, "Loading fragments...")
+
     try:
         case = load_prepared_case_from_manifest_entry(
             entry, extraction_method=task["extraction_method"]
@@ -1429,11 +1479,13 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
         if case.detected_shape not in supported_shapes:
             return {"status": "unsupported", "run_key": task["run_key"]}
 
+        _emit("update", 0.0, "Running...")
         row, result_image, _ = evaluate_reconstruction(
             case=case,
             reconstruct_name=rec_name,
             reconstruct_fn=RECONSTRUCT_FN_MAP[fn_name],
             reconstruct_params=params,
+            progress_callback=_progress_cb if _WORKER_PROGRESS_QUEUE is not None else None,
         )
 
         # Optional: uncomment to save reconstructed images directly from workers
@@ -1462,6 +1514,39 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
             "rec_name": rec_name,
             "error": str(exc),
         }
+    finally:
+        _emit("idle", 0.0, "")
+
+
+def _progress_listener(
+    progress_queue: Any,
+    worker_bars: dict[int, tqdm],
+    render_lock: threading.Lock,
+) -> None:
+    """Consumes worker progress events and updates the fixed per-worker tqdm rows."""
+    while True:
+        item = progress_queue.get()
+        if item is None:
+            break
+        event, slot, label, frac, msg = item
+        bar = worker_bars.get(slot)
+        if bar is None:
+            continue
+        with render_lock:
+            if event == "start":
+                bar.reset(total=100)
+                bar.set_description_str(label.ljust(28), refresh=False)
+                bar.set_postfix_str(msg[:28], refresh=False)
+                bar.n = 0
+            elif event == "update":
+                bar.set_postfix_str(msg[:28], refresh=False)
+                bar.n = min(100.0, max(0.0, round(float(frac) * 100.0, 1)))
+            elif event == "idle":
+                bar.reset(total=100)
+                bar.set_description_str(f"W{slot:02d} idle".ljust(28), refresh=False)
+                bar.set_postfix_str("", refresh=False)
+                bar.n = 0
+            bar.refresh()
 
 
 def run_reconstruction_benchmark(
@@ -1478,7 +1563,8 @@ def run_reconstruction_benchmark(
     Phase 2: Loads all manifests from `manifests_dir`, skips combinations already present in ANY
     `runs/results_*.csv` file, and writes new results to `runs/results_<host>_<timestamp>_p<pid>.csv`.
     When `max_workers > 1`, executes pending (cut, algorithm) tasks in parallel using separate
-    processes while keeping all CSV writes in the main process.
+    processes, pinning each worker's tqdm bar to its own row while keeping all CSV writes in the
+    main process.
     """
     manifest_entries = _load_all_manifests(manifests_dir)
     if not manifest_entries:
@@ -1565,7 +1651,9 @@ def run_reconstruction_benchmark(
             return
         if res["status"] == "error":
             e = res["entry"]
-            print(f"  [ERROR] {e['doc_id']} | {e['split_method']} | {res['rec_name']}: {res['error']}")
+            log_fn(
+                f"  [ERROR] {e['doc_id']} | {e['split_method']} | {res['rec_name']}: {res['error']}"
+            )
             return
 
         row = res["row"]
@@ -1580,7 +1668,7 @@ def run_reconstruction_benchmark(
 
         newly_evaluated += 1
         e = res["entry"]
-        print(
+        log_fn(
             f"[RECONSTRUCT] {e['doc_id']} | {e['split_method']} | {res['rec_name']} "
             f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
             f"(new={newly_evaluated}, skipped={skipped}) "
@@ -1607,29 +1695,84 @@ def run_reconstruction_benchmark(
                 f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
             )
     else:
+        if os.name == "nt":
+            os.system("")  # Enable ANSI cursor positioning in Windows cmd/PowerShell
+
         actual_workers = min(max_workers, len(tasks))
-        print(f"[RECONSTRUCT] Starting {len(tasks)} pending tasks across {actual_workers} worker processes...")
-        executor = ProcessPoolExecutor(
-            max_workers=actual_workers,
-            initializer=_worker_init,
-            initargs=(needs_edge_model,),
+        print(
+            f"[RECONSTRUCT] Starting {len(tasks)} pending tasks across "
+            f"{actual_workers} worker processes..."
         )
-        interrupted = False
-        try:
-            futures = [executor.submit(_run_benchmark_task, t) for t in tasks]
-            for future in as_completed(futures):
-                done += 1
-                _record_result(future.result())
-        except KeyboardInterrupt:
-            interrupted = True
-            executor.shutdown(wait=False, cancel_futures=True)
-            print(
-                f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
-                f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+
+        render_lock = threading.Lock()
+
+        def _locked_log(msg: str) -> None:
+            with render_lock:
+                tqdm.write(msg)
+
+        with mp.Manager() as manager:
+            slot_queue = manager.Queue()
+            progress_queue = manager.Queue()
+            for slot in range(1, actual_workers + 1):
+                slot_queue.put(slot)
+
+            overall_bar = tqdm(
+                total=total,
+                initial=done,
+                position=0,
+                desc="Overall".ljust(28),
+                leave=True,
+                dynamic_ncols=True,
             )
-        finally:
-            if not interrupted:
-                executor.shutdown(wait=True)
+            worker_bars = {
+                slot: tqdm(
+                    total=100,
+                    position=slot,
+                    desc=f"W{slot:02d} idle".ljust(28),
+                    leave=True,
+                    dynamic_ncols=True,
+                    bar_format="{desc} |{bar}| {percentage:5.1f}% [{elapsed}] {postfix}",
+                )
+                for slot in range(1, actual_workers + 1)
+            }
+
+            listener = threading.Thread(
+                target=_progress_listener,
+                args=(progress_queue, worker_bars, render_lock),
+                daemon=True,
+            )
+            listener.start()
+
+            executor = ProcessPoolExecutor(
+                max_workers=actual_workers,
+                initializer=_worker_init,
+                initargs=(needs_edge_model, slot_queue, progress_queue),
+            )
+            interrupted = False
+            try:
+                futures = [executor.submit(_run_benchmark_task, t) for t in tasks]
+                for future in as_completed(futures):
+                    done += 1
+                    res = future.result()
+                    with render_lock:
+                        overall_bar.update(1)
+                    _record_result(res, log_fn=_locked_log)
+            except KeyboardInterrupt:
+                interrupted = True
+                executor.shutdown(wait=False, cancel_futures=True)
+                _locked_log(
+                    f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
+                    f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+                )
+            finally:
+                if not interrupted:
+                    executor.shutdown(wait=True)
+                progress_queue.put(None)
+                listener.join(timeout=2.0)
+                with render_lock:
+                    for bar in worker_bars.values():
+                        bar.close()
+                    overall_bar.close()
 
     print(
         f"[RECONSTRUCT SUMMARY] New: {newly_evaluated}, skipped: {skipped}, "
