@@ -1,3 +1,13 @@
+import os
+
+# Cap internal library threads BEFORE importing cv2/numpy/scipy/rapidocr/torch
+# so multiple worker processes do not oversubscribe CPU cores.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+
 from pathlib import Path
 import sys
 
@@ -9,17 +19,18 @@ for _path in (ROOT_DIR, ROOT_DIR / "src"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
-import math
-import random
-import time
-from typing import Any, Callable
+from dataclasses import dataclass
 from datetime import datetime
 import json
-import os
-import zlib
+import math
+import random
 import re
 import socket
+import time
+from typing import Any, Callable
+import zlib
 
 import cv2
 import numpy as np
@@ -33,21 +44,21 @@ from models import (
 )
 from processing import extract_fragments, get_fragment_contours
 from reconstruction_algorithms import run_emd, run_evolution_cluster, run_pairwise, run_rectangles
-from src.processing import mask_generator, image_splitter
-from utils import read_image
+from reconstruction_algorithms.auto import Shape, _classify_rectangular_layout, get_shape
+from src.processing import image_splitter, mask_generator
 from src.reconstruction_algorithms.nn_models import default_device, load_edge_model
 from src.ui.main_window import EDGE_WEIGHTS_PATH
+from utils import read_image
 
-from scipy.optimize import linear_sum_assignment
-from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 from rapidfuzz.distance import Levenshtein
-
-from dataclasses import dataclass
-from reconstruction_algorithms.auto import Shape, _classify_rectangular_layout, get_shape
+from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
+_WORKER_EDGE_MODEL: Any | None = None
+
 
 def _imread_unicode(path: Path, flags: int = cv2.IMREAD_UNCHANGED) -> np.ndarray | None:
     if not path.is_file():
@@ -67,13 +78,15 @@ def _imwrite_unicode(path: Path, image: np.ndarray) -> bool:
     path.write_bytes(encoded.tobytes())
     return True
 
+
 def _fragment_invariant_features(frag: ImageFragment) -> tuple[float, np.ndarray]:
     """Extracts translation- and rotation-invariant shape + ink descriptors from a BGRA fragment."""
     alpha = frag.data[:, :, 3]
     mask = (alpha > 127).astype(np.uint8)
     area = float(np.count_nonzero(mask))
     if area == 0:
-        return 0.0, np.zeros(26, dtype=np.float64)
+        # Length matches concatenated vector below: 1 + 2 + 3 + 3 + 16 = 25
+        return 0.0, np.zeros(25, dtype=np.float64)
 
     # Shape descriptors: compactness + log-scaled Hu moments
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -135,6 +148,7 @@ def pair_fragments_one_to_one(
         work[r, :] = np.inf
         work[:, c] = np.inf
     return pairs
+
 
 def _rotated_bbox_size(w: int, h: int, angle_deg: float) -> tuple[float, float]:
     rad = math.radians(angle_deg)
@@ -222,7 +236,7 @@ def location_and_rotation(
     for orig_frag, rec_frag in pairs:
         area = float(np.count_nonzero(orig_frag.data[:, :, 3] > 127))
         weight = max(area, 1.0)
-        
+
         cx1, cy1 = _fragment_center(orig_frag)
         cx2, cy2 = _fragment_center(rec_frag)
         loc_err = math.hypot(cx1 - cx2, cy1 - cy2)
@@ -299,6 +313,7 @@ def full_location_and_rotation(
 
     return best_breakdown
 
+
 # def _get_ocr_engine() -> RapidOCR:
 #     global _OCR_ENGINE
 #     if _OCR_ENGINE is None:
@@ -310,6 +325,7 @@ def full_location_and_rotation(
 #             }
 #         )
 #     return _OCR_ENGINE
+
 
 def _get_ocr_engine() -> RapidOCR:
     global _OCR_ENGINE
@@ -330,9 +346,13 @@ def _get_ocr_engine() -> RapidOCR:
                 # how much the detected boxes grow: 1.5 as in the DB paper (Liao et al. 2020) and PaddleOCR;
                 # bigger boxes take in letters of the neighbouring words and lines
                 "Det.unclip_ratio": 1.5,
+                # Prevent ONNX Runtime from spawning extra threads inside each worker process
+                "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             }
         )
     return _OCR_ENGINE
+
 
 def _prepare_image_for_ocr(image: np.ndarray) -> np.ndarray:
     """Converts grayscale or BGRA images to 3-channel BGR (compositing alpha onto white)."""
@@ -345,6 +365,7 @@ def _prepare_image_for_ocr(image: np.ndarray) -> np.ndarray:
         return (rgb * alpha + white_bg * (1.0 - alpha)).astype(np.uint8)
     return image
 
+
 def extract_ocr_text(image: np.ndarray) -> str:
     """Runs RapidOCR on an image and returns whitespace-normalized text."""
     engine = _get_ocr_engine()
@@ -352,6 +373,7 @@ def extract_ocr_text(image: np.ndarray) -> str:
     output = engine(ocr_input)
     txts = output.txts or []
     return " ".join(" ".join(txts).split())
+
 
 def ocr_edit_distance_metric(
     original_image: np.ndarray,
@@ -383,6 +405,7 @@ def ocr_edit_distance_metric(
         "rec_text": rec_text,
     }
 
+
 def _format_param_value(val: Any) -> str:
     if isinstance(val, (int, float, str, bool)) or val is None:
         return str(val)
@@ -393,6 +416,7 @@ def _format_params(params: dict[str, Any] | None) -> str:
     if not params:
         return "default"
     return ", ".join(f"{k}={_format_param_value(v)}" for k, v in sorted(params.items()))
+
 
 def _to_project_rel_path(path: Path) -> str:
     try:
@@ -458,7 +482,7 @@ def _save_manifest_atomic(manifest_path: Path, entries: list[dict[str, Any]]) ->
 def _get_run_tag() -> str:
     host = re.sub(r"[^a-zA-Z0-9_-]", "_", socket.gethostname())
     ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    return f"{host}_{ts}"
+    return f"{host}_{ts}_p{os.getpid()}"
 
 
 def _load_all_manifests(manifests_dir: Path) -> list[dict[str, Any]]:
@@ -519,6 +543,7 @@ def _append_csv_row(csv_path: Path, row: dict[str, Any], fieldnames: list[str]) 
         writer.writerow(row)
         f.flush()
 
+
 @dataclass
 class PreparedBenchmarkCase:
     image_path: Path
@@ -577,6 +602,7 @@ def prepare_benchmark_case(
         extract_time_s=extract_time_s,
     )
 
+
 def load_prepared_case_from_manifest_entry(
     entry: dict[str, Any],
     extraction_method: ExtractionMethod = ExtractionMethod.FLOOD_FILL,
@@ -614,6 +640,7 @@ def load_prepared_case_from_manifest_entry(
         extract_time_s=extract_time_s,
         cut_id=entry["cut_id"],
     )
+
 
 def evaluate_reconstruction(
     case: PreparedBenchmarkCase,
@@ -687,16 +714,17 @@ def evaluate_reconstruction(
 
     return row_dict, reconstructed_image, ocr_debug
 
+
 def get_features(case) -> dict:
     """
     Returns the fragments' features:
-    - number of fragments
-    - size of fragments (mean, std, min, max)
-    - number of vertices (mean, std, min, max) & boundary curviness (mean, max)
-    - shape of fragments & rectangular layout (grid vs. segments)
-    - text and image content ratios
-    - place of the cut (whether cut borders intersect text or images)
-    - grayscale intensity statistics of the whole document and along cut edges
+- number of fragments
+- size of fragments (mean, std, min, max)
+- number of vertices (mean, std, min, max) & boundary curviness (mean, max)
+- shape of fragments & rectangular layout (grid vs. segments)
+- text and image content ratios
+- place of the cut (whether cut borders intersect text or images)
+- grayscale intensity statistics of the whole document and along cut edges
     """
     fragments = case.extracted_fragments
     shape = case.detected_shape.value
@@ -884,8 +912,8 @@ def _fragment_contour_metrics(
 ) -> tuple[int, float]:
     """
     Returns `(num_vertices, curviness)` for the largest external contour in `mask`.
-    - `num_vertices`: 4 for rectangular pieces, otherwise vertex count after Douglas-Peucker simplification.
-    - `curviness`: relative area deviation between the true contour and a coarse chord polygon.
+- `num_vertices`: 4 for rectangular pieces, otherwise vertex count after Douglas-Peucker simplification.
+- `curviness`: relative area deviation between the true contour and a coarse chord polygon.
     """
     padded = cv2.copyMakeBorder(mask.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     contours, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -945,6 +973,7 @@ def _classify_content_masks(gray: np.ndarray, mask: np.ndarray) -> tuple[np.ndar
             image_mask[comp_pixels] = True
 
     return text_mask, image_mask
+
 
 def format_results_table(rows: list[dict[str, Any]]) -> str:
     """Formats a list of benchmark result dicts into a clean Markdown/ASCII table."""
@@ -1008,6 +1037,7 @@ def save_results_csv(rows: list[dict[str, Any]], csv_path: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
+
 def render_benchmark_preview(image: np.ndarray, row: dict[str, Any]) -> np.ndarray:
     if image.ndim == 2:
         bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -1065,6 +1095,7 @@ def render_benchmark_preview(image: np.ndarray, row: dict[str, Any]) -> np.ndarr
 
     return canvas
 
+
 def show_benchmark_viewer(previews: list[tuple[str, np.ndarray]]) -> None:
     if not previews:
         return
@@ -1091,6 +1122,7 @@ def show_benchmark_viewer(previews: list[tuple[str, np.ndarray]]) -> None:
             idx = min(total - 1, idx + 1)
 
     cv2.destroyAllWindows()
+
 
 def _sample_strips_scenario(rng: random.Random) -> dict[str, Any]:
     method = rng.choice([
@@ -1228,6 +1260,7 @@ def create_splitting_scenarios(
 
     return scenarios
 
+
 def generate_cut_cases(
     doc_paths: list[Path],
     manifests_dir: Path,
@@ -1348,6 +1381,89 @@ def generate_cut_cases(
     return list(existing_by_key.values())
 
 
+RECONSTRUCT_FN_MAP: dict[str, Callable[..., tuple[np.ndarray, list[ImageFragment]]]] = {
+    "run_pairwise": run_pairwise,
+    "run_rectangles": run_rectangles,
+    "run_emd": run_emd,
+    "run_evolution_cluster": run_evolution_cluster,
+}
+
+
+def _load_default_edge_model() -> Any:
+    device = default_device()
+    if not EDGE_WEIGHTS_PATH.is_file():
+        raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
+    return load_edge_model(EDGE_WEIGHTS_PATH, device)
+
+
+def _worker_init(needs_edge_model: bool) -> None:
+    """Initializes each worker process with single-threaded libraries and optional edge model."""
+    global _WORKER_EDGE_MODEL
+    cv2.setNumThreads(1)
+    try:
+        import torch
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+    except ImportError:
+        pass
+
+    if needs_edge_model:
+        _WORKER_EDGE_MODEL = _load_default_edge_model()
+
+
+def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Executes one (cut, reconstruction algorithm) pair inside a worker process."""
+    entry = task["entry"]
+    rec_name = task["reconstruct_name"]
+    fn_name = task["fn_name"]
+    params = dict(task["reconstruct_params"])
+    supported_shapes = task["supported_shapes"]
+
+    if params.get("model") == "__EDGE_MODEL__":
+        params["model"] = _WORKER_EDGE_MODEL
+
+    try:
+        case = load_prepared_case_from_manifest_entry(
+            entry, extraction_method=task["extraction_method"]
+        )
+        if case.detected_shape not in supported_shapes:
+            return {"status": "unsupported", "run_key": task["run_key"]}
+
+        row, result_image, _ = evaluate_reconstruction(
+            case=case,
+            reconstruct_name=rec_name,
+            reconstruct_fn=RECONSTRUCT_FN_MAP[fn_name],
+            reconstruct_params=params,
+        )
+
+        # Optional: uncomment to save reconstructed images directly from workers
+        # safe_rec = rec_name.replace(" ", "_").replace("+", "_")
+        # cut_id = entry.get("cut_id", f"{entry['doc_id']}__{case.splitting_method.name}")
+        # _imwrite_unicode(task["images_out_dir"] / f"{cut_id}__{safe_rec}.png", result_image)
+
+        preview = None
+        if task["collect_previews"]:
+            title = f"{entry['doc_id']} | {case.splitting_method.value} | {rec_name}"
+            preview = (title, render_benchmark_preview(result_image, row))
+
+        return {
+            "status": "ok",
+            "run_key": task["run_key"],
+            "entry": entry,
+            "rec_name": rec_name,
+            "row": row,
+            "preview": preview,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "run_key": task["run_key"],
+            "entry": entry,
+            "rec_name": rec_name,
+            "error": str(exc),
+        }
+
+
 def run_reconstruction_benchmark(
     manifests_dir: Path,
     reconstruct_scenarios: list[dict[str, Any]],
@@ -1356,10 +1472,13 @@ def run_reconstruction_benchmark(
     doc_paths: list[Path] | None = None,
     extraction_method: ExtractionMethod = ExtractionMethod.FLOOD_FILL,
     collect_previews: bool = False,
+    max_workers: int = 1,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, np.ndarray]]]:
     """
     Phase 2: Loads all manifests from `manifests_dir`, skips combinations already present in ANY
-    `runs/results_*.csv` file, and writes new results to `runs/results_<host>_<timestamp>.csv`.
+    `runs/results_*.csv` file, and writes new results to `runs/results_<host>_<timestamp>_p<pid>.csv`.
+    When `max_workers > 1`, executes pending (cut, algorithm) tasks in parallel using separate
+    processes while keeping all CSV writes in the main process.
     """
     manifest_entries = _load_all_manifests(manifests_dir)
     if not manifest_entries:
@@ -1367,6 +1486,8 @@ def run_reconstruction_benchmark(
         return [], []
 
     allowed_doc_ids = {p.stem for p in doc_paths} if doc_paths is not None else None
+    if allowed_doc_ids is not None:
+        manifest_entries = [e for e in manifest_entries if e["doc_id"] in allowed_doc_ids]
 
     existing_rows = _load_all_csv_rows(runs_dir)
     completed_keys: set[tuple[str, str, str]] = {
@@ -1388,84 +1509,127 @@ def run_reconstruction_benchmark(
 
     newly_evaluated = 0
     skipped = 0
-
-    if allowed_doc_ids is not None:
-        manifest_entries = [e for e in manifest_entries if e["doc_id"] in allowed_doc_ids]
     total = len(manifest_entries) * len(reconstruct_scenarios)
     done = 0
 
-    try:
-        for entry in manifest_entries:
-            doc_id = entry["doc_id"]
+    if total == 0:
+        print("[RECONSTRUCT] No matching manifest entries or scenarios to evaluate.")
+        return all_rows, result_previews
 
-            cut_id = entry["cut_id"]
-            split_method_val = entry["split_method"]
+    # Start cuts with the most fragments first for better load balancing
+    sorted_entries = sorted(
+        manifest_entries, key=lambda e: int(e.get("n_orig_frags", 0)), reverse=True
+    )
 
-            pending_recs = []
-            for rec_cfg in reconstruct_scenarios:
-                rec_name = rec_cfg["reconstruct_name"]
-                rec_params_str = _format_params(rec_cfg.get("reconstruct_params"))
-                run_key = (cut_id, rec_name, rec_params_str)
-                if run_key in completed_keys:
-                    skipped += 1
-                    done += 1
-                else:
-                    pending_recs.append((rec_cfg, run_key))
+    fn_to_name = {fn: name for name, fn in RECONSTRUCT_FN_MAP.items()}
+    tasks: list[dict[str, Any]] = []
+    needs_edge_model = False
 
-            if not pending_recs:
+    for entry in sorted_entries:
+        cut_id = entry["cut_id"]
+        for rec_cfg in reconstruct_scenarios:
+            rec_name = rec_cfg["reconstruct_name"]
+            rec_params = dict(rec_cfg.get("reconstruct_params") or {})
+            rec_params_str = _format_params(rec_params)
+            run_key = (cut_id, rec_name, rec_params_str)
+
+            if run_key in completed_keys:
+                skipped += 1
+                done += 1
                 continue
 
-            case = load_prepared_case_from_manifest_entry(entry, extraction_method=extraction_method)
+            model_val = rec_params.get("model")
+            if model_val == "__EDGE_MODEL__":
+                needs_edge_model = True
+            elif model_val is not None and max_workers > 1:
+                raise ValueError(
+                    "Pass load_model=False to load_reconstruct_scenarios() when running with "
+                    "max_workers > 1 so each worker loads the edge model instead of pickling it."
+                )
 
-            for rec_cfg, run_key in pending_recs:
-                done += 1
-                
-                if case.detected_shape not in rec_cfg["supported_shapes"]:
-                    continue
+            tasks.append({
+                "entry": entry,
+                "reconstruct_name": rec_name,
+                "fn_name": fn_to_name[rec_cfg["reconstruct_fn"]],
+                "reconstruct_params": rec_params,
+                "supported_shapes": rec_cfg["supported_shapes"],
+                "extraction_method": extraction_method,
+                "collect_previews": collect_previews,
+                "images_out_dir": images_out_dir,
+                "run_key": run_key,
+            })
 
-                rec_name = rec_cfg["reconstruct_name"]
-                try:
-                    row, result_image, _ = evaluate_reconstruction(
-                        case=case,
-                        reconstruct_name=rec_name,
-                        reconstruct_fn=rec_cfg["reconstruct_fn"],
-                        reconstruct_params=rec_cfg.get("reconstruct_params"),
-                    )
+    def _record_result(res: dict[str, Any]) -> None:
+        nonlocal csv_fieldnames, newly_evaluated
+        if res["status"] == "unsupported":
+            return
+        if res["status"] == "error":
+            e = res["entry"]
+            print(f"  [ERROR] {e['doc_id']} | {e['split_method']} | {res['rec_name']}: {res['error']}")
+            return
 
-                    if csv_fieldnames is None:
-                        csv_fieldnames = list(row.keys())
+        row = res["row"]
+        if csv_fieldnames is None:
+            csv_fieldnames = list(row.keys())
 
-                    _append_csv_row(session_csv_path, row, csv_fieldnames)
-                    completed_keys.add(run_key)
-                    all_rows.append(row)
+        _append_csv_row(session_csv_path, row, csv_fieldnames)
+        completed_keys.add(res["run_key"])
+        all_rows.append(row)
+        if res["preview"] is not None:
+            result_previews.append(res["preview"])
 
-                    # safe_rec = rec_name.replace(" ", "_").replace("+", "_")
-                    # cut_id = entry.get("cut_id", f"{doc_id}__{case.splitting_method.name}")
-                    # out_img_name = f"{cut_id}__{safe_rec}.png"
-                    # _imwrite_unicode(images_out_dir / out_img_name, result_image)
-
-                    if collect_previews:
-                        preview_img = render_benchmark_preview(result_image, row)
-                        title = f"{doc_id} | {case.splitting_method.value} | {rec_name}"
-                        result_previews.append((title, preview_img))
-
-                    newly_evaluated += 1
-                    print(
-                        f"[RECONSTRUCT] {doc_id} | {split_method_val} | {rec_name} "
-                        f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
-                        f"(new={newly_evaluated}, skipped={skipped})"
-                        f"[{done}/{total} | {done / total * 100:.1f}% | {total - done} to go] "
-                    )
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:
-                    print(f"  [ERROR] {doc_id} | {split_method_val} | {rec_name}: {exc}")
-
-    except KeyboardInterrupt:
+        newly_evaluated += 1
+        e = res["entry"]
         print(
-            f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
-            f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+            f"[RECONSTRUCT] {e['doc_id']} | {e['split_method']} | {res['rec_name']} "
+            f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
+            f"(new={newly_evaluated}, skipped={skipped}) "
+            f"[{done}/{total} | {done / total * 100:.1f}% | {total - done} to go]"
         )
+
+    if not tasks:
+        print(
+            f"[RECONSTRUCT SUMMARY] New: 0, skipped: {skipped}, "
+            f"total across all runs: {len(all_rows)}"
+        )
+        return all_rows, result_previews
+
+    if max_workers <= 1:
+        # Sequential execution (best for exact, uncontended reconstruct_time measurements)
+        _worker_init(needs_edge_model)
+        try:
+            for task in tasks:
+                done += 1
+                _record_result(_run_benchmark_task(task))
+        except KeyboardInterrupt:
+            print(
+                f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
+                f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+            )
+    else:
+        actual_workers = min(max_workers, len(tasks))
+        print(f"[RECONSTRUCT] Starting {len(tasks)} pending tasks across {actual_workers} worker processes...")
+        executor = ProcessPoolExecutor(
+            max_workers=actual_workers,
+            initializer=_worker_init,
+            initargs=(needs_edge_model,),
+        )
+        interrupted = False
+        try:
+            futures = [executor.submit(_run_benchmark_task, t) for t in tasks]
+            for future in as_completed(futures):
+                done += 1
+                _record_result(future.result())
+        except KeyboardInterrupt:
+            interrupted = True
+            executor.shutdown(wait=False, cancel_futures=True)
+            print(
+                f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
+                f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+            )
+        finally:
+            if not interrupted:
+                executor.shutdown(wait=True)
 
     print(
         f"[RECONSTRUCT SUMMARY] New: {newly_evaluated}, skipped: {skipped}, "
@@ -1474,18 +1638,11 @@ def run_reconstruction_benchmark(
     return all_rows, result_previews
 
 
-RECONSTRUCT_FN_MAP: dict[str, Callable[..., tuple[np.ndarray, list[ImageFragment]]]] = {
-    "run_pairwise": run_pairwise,
-    "run_rectangles": run_rectangles,
-    "run_emd": run_emd,
-    "run_evolution_cluster": run_evolution_cluster,
-}
-
-
 def load_reconstruct_scenarios(
     scenarios_json_path: Path,
     edge_model: Any | None = None,
     include_disabled: bool = False,
+    load_model: bool = True,
 ) -> list[dict[str, Any]]:
     """Loads reconstruction scenarios from JSON and resolves function names, Shape enums, and model weights."""
     with open(scenarios_json_path, mode="r", encoding="utf-8") as f:
@@ -1512,12 +1669,9 @@ def load_reconstruct_scenarios(
             }
 
         params = dict(item.get("reconstruct_params", {}))
-        if params.get("model") == "__EDGE_MODEL__":
+        if params.get("model") == "__EDGE_MODEL__" and load_model:
             if edge_model is None:
-                device = default_device()
-                if not EDGE_WEIGHTS_PATH.is_file():
-                    raise FileNotFoundError(f"The weights of the network are missing: {EDGE_WEIGHTS_PATH}")
-                edge_model = load_edge_model(EDGE_WEIGHTS_PATH, device)
+                edge_model = _load_default_edge_model()
             params["model"] = edge_model
 
         loaded.append({
@@ -1531,7 +1685,7 @@ def load_reconstruct_scenarios(
 
 
 if __name__ == "__main__":
-    bench_type = "LONG" # "LONG"
+    bench_type = "LONG"  # "LONG"
 
     # Change into test images
     docs_dir = DATA_DIR / "full_docs"
@@ -1549,6 +1703,9 @@ if __name__ == "__main__":
     ALL_SHAPES = {Shape.STRIPS, Shape.GRID, Shape.SEGMENTS, Shape.RECTANGLES, Shape.POLYGONS, Shape.CURVES}
 
     SHOW_PREVIEW = False
+
+    # Tune based on physical cores and RAM (e.g., 6 for a 6C/12T CPU, 8-10 for 12 physical cores, 1 for exact timing)
+    MAX_WORKERS = max(1, (os.cpu_count() or 4) - 2)
 
     # splitting_scenarios = [
     #     {
@@ -1580,7 +1737,10 @@ if __name__ == "__main__":
     # ]
 
     reconstruct_scenarios_path = DATA_DIR / "reconstruct_scenarios.json"
-    reconstruct_scenarios = load_reconstruct_scenarios(reconstruct_scenarios_path)
+    reconstruct_scenarios = load_reconstruct_scenarios(
+        reconstruct_scenarios_path,
+        load_model=False,
+    )
 
     # generate_cut_cases(
     #     doc_paths=doc_paths,
@@ -1601,6 +1761,7 @@ if __name__ == "__main__":
         doc_paths=None,
         extraction_method=ExtractionMethod.FLOOD_FILL,
         collect_previews=SHOW_PREVIEW,
+        max_workers=MAX_WORKERS,
     )
 
     # print("\n" + format_results_table(results))
