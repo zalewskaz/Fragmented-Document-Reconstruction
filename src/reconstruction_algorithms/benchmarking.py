@@ -1451,8 +1451,11 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
         params["model"] = _WORKER_EDGE_MODEL
 
     slot = int(os.environ.get("WORKER_SLOT", "0"))
-    label = f"W{slot:02d} {entry['doc_id'][:12]} | {rec_name[:9]}"
-    last_emit = 0.0
+    cut_hash = entry["cut_id"].rsplit("__", 1)[-1]  # e.g. "a3f91c02"
+    split_name = entry.get("split_method_name", entry["split_method"])
+    label = f"W{slot:02d} {entry['doc_id'][:10]} {split_name[:12]} #{cut_hash[:6]} | {rec_name}"
+    PROGRESS_STEP_PCT = 5
+    last_pct = 0
     last_msg = ""
 
     def _emit(event: str, frac: float = 0.0, msg: str = "") -> None:
@@ -1463,12 +1466,15 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
                 pass
 
     def _progress_cb(frac: float, msg: str = "") -> None:
-        nonlocal last_emit, last_msg
-        now = time.monotonic()
-        if now - last_emit >= 0.25 or msg != last_msg or frac >= 1.0:
-            last_emit = now
+        nonlocal last_pct, last_msg
+        raw_pct = min(100, max(0, int(frac * 100)))
+        pct = 100 if raw_pct == 100 else (raw_pct // PROGRESS_STEP_PCT) * PROGRESS_STEP_PCT
+        if pct >= last_pct + PROGRESS_STEP_PCT or (
+            pct == 100 and (last_pct < 100 or msg != last_msg)
+        ):
+            last_pct = pct
             last_msg = msg
-            _emit("update", frac, msg)
+            _emit("update", pct / 100.0, msg)
 
     _emit("start", 0.0, "Loading fragments...")
 
@@ -1517,6 +1523,9 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
     finally:
         _emit("idle", 0.0, "")
 
+BAR_DESC_WIDTH = 52
+BAR_POSTFIX_WIDTH = 24
+BAR_TOTAL_WIDTH = 112
 
 def _progress_listener(
     progress_queue: Any,
@@ -1535,15 +1544,15 @@ def _progress_listener(
         with render_lock:
             if event == "start":
                 bar.reset(total=100)
-                bar.set_description_str(label.ljust(28), refresh=False)
-                bar.set_postfix_str(msg[:28], refresh=False)
+                bar.set_description_str(label[:BAR_DESC_WIDTH].ljust(BAR_DESC_WIDTH), refresh=False)
+                bar.set_postfix_str(msg[:BAR_POSTFIX_WIDTH], refresh=False)
                 bar.n = 0
             elif event == "update":
-                bar.set_postfix_str(msg[:28], refresh=False)
+                bar.set_postfix_str(msg[:BAR_POSTFIX_WIDTH], refresh=False)
                 bar.n = min(100.0, max(0.0, round(float(frac) * 100.0, 1)))
             elif event == "idle":
                 bar.reset(total=100)
-                bar.set_description_str(f"W{slot:02d} idle".ljust(28), refresh=False)
+                bar.set_description_str(f"W{slot:02d} idle".ljust(BAR_DESC_WIDTH), refresh=False)
                 bar.set_postfix_str("", refresh=False)
                 bar.n = 0
             bar.refresh()
@@ -1720,18 +1729,18 @@ def run_reconstruction_benchmark(
                 total=total,
                 initial=done,
                 position=0,
-                desc="Overall".ljust(28),
+                desc="Overall".ljust(BAR_DESC_WIDTH),
                 leave=True,
-                dynamic_ncols=True,
+                ncols=BAR_TOTAL_WIDTH,
             )
             worker_bars = {
                 slot: tqdm(
                     total=100,
                     position=slot,
-                    desc=f"W{slot:02d} idle".ljust(28),
+                    desc=f"W{slot:02d} idle".ljust(BAR_DESC_WIDTH),
                     leave=True,
-                    dynamic_ncols=True,
-                    bar_format="{desc} |{bar}| {percentage:5.1f}% [{elapsed}] {postfix}",
+                    ncols=BAR_TOTAL_WIDTH,
+                    bar_format="{desc} |{bar:15}| {percentage:3.0f}% [{elapsed}]{postfix}",
                 )
                 for slot in range(1, actual_workers + 1)
             }
