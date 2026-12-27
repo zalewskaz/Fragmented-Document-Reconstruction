@@ -420,7 +420,14 @@ def _format_param_value(val: Any) -> str:
 def _format_params(params: dict[str, Any] | None) -> str:
     if not params:
         return "default"
-    return ", ".join(f"{k}={_format_param_value(v)}" for k, v in sorted(params.items()))
+    parts = []
+    for k, v in sorted(params.items()):
+        if k == "model" and v is not None and not isinstance(v, str):
+            val_str = "__EDGE_MODEL__"
+        else:
+            val_str = _format_param_value(v)
+        parts.append(f"{k}={val_str}")
+    return ", ".join(parts)
 
 
 def _to_project_rel_path(path: Path) -> str:
@@ -1454,8 +1461,10 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
     cut_hash = entry["cut_id"].rsplit("__", 1)[-1]  # e.g. "a3f91c02"
     split_name = entry.get("split_method_name", entry["split_method"])
     label = f"W{slot:02d} {entry['doc_id'][:10]} {split_name[:12]} #{cut_hash[:6]} | {rec_name}"
+    
     PROGRESS_STEP_PCT = 0.1
-    last_pct = 0
+    step_tenths = max(1, round(PROGRESS_STEP_PCT * 10))
+    last_tenths = 0
     last_msg = ""
 
     def _emit(event: str, frac: float = 0.0, msg: str = "") -> None:
@@ -1466,15 +1475,15 @@ def _run_benchmark_task(task: dict[str, Any]) -> dict[str, Any]:
                 pass
 
     def _progress_cb(frac: float, msg: str = "") -> None:
-        nonlocal last_pct, last_msg
-        raw_pct = min(100, max(0, int(frac * 100)))
-        pct = 100 if raw_pct == 100 else (raw_pct // PROGRESS_STEP_PCT) * PROGRESS_STEP_PCT
-        if pct >= last_pct + PROGRESS_STEP_PCT or (
-            pct == 100 and (last_pct < 100 or msg != last_msg)
+        nonlocal last_tenths, last_msg
+        raw_tenths = min(1000, max(0, round(float(frac) * 1000)))
+        tenths = 1000 if raw_tenths == 1000 else (raw_tenths // step_tenths) * step_tenths
+        if tenths >= last_tenths + step_tenths or (
+            tenths == 1000 and (last_tenths < 1000 or msg != last_msg)
         ):
-            last_pct = pct
+            last_tenths = tenths
             last_msg = msg
-            _emit("update", pct / 100.0, msg)
+            _emit("update", tenths / 1000.0, msg)
 
     _emit("start", 0.0, "Loading fragments...")
 
@@ -1604,6 +1613,7 @@ def run_reconstruction_benchmark(
 
     newly_evaluated = 0
     skipped = 0
+    unsupported = 0
     total = len(manifest_entries) * len(reconstruct_scenarios)
     done = 0
 
@@ -1611,16 +1621,11 @@ def run_reconstruction_benchmark(
         print("[RECONSTRUCT] No matching manifest entries or scenarios to evaluate.")
         return all_rows, result_previews
 
-    # Start cuts with the most fragments first for better load balancing
-    sorted_entries = sorted(
-        manifest_entries, key=lambda e: int(e.get("n_orig_frags", 0)), reverse=True
-    )
-
     fn_to_name = {fn: name for name, fn in RECONSTRUCT_FN_MAP.items()}
     tasks: list[dict[str, Any]] = []
     needs_edge_model = False
 
-    for entry in sorted_entries:
+    for entry in manifest_entries:
         cut_id = entry["cut_id"]
         for rec_cfg in reconstruct_scenarios:
             rec_name = rec_cfg["reconstruct_name"]
@@ -1654,9 +1659,17 @@ def run_reconstruction_benchmark(
                 "run_key": run_key,
             })
 
-    def _record_result(res: dict[str, Any]) -> None:
-        nonlocal csv_fieldnames, newly_evaluated
+    def _record_result(
+            res: dict[str, Any],
+            log_fn: Callable[[str], None] = print,
+            ) -> None:
+        nonlocal csv_fieldnames, newly_evaluated, unsupported
         if res["status"] == "unsupported":
+            unsupported += 1
+            e = res["entry"]
+            log_fn(
+                f"  [UNSUPPORTED] {e['doc_id']} | {res['rec_name']}"
+            )
             return
         if res["status"] == "error":
             e = res["entry"]
@@ -1680,7 +1693,7 @@ def run_reconstruction_benchmark(
         log_fn(
             f"[RECONSTRUCT] {e['doc_id']} | {e['split_method']} | {res['rec_name']} "
             f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
-            f"(new={newly_evaluated}, skipped={skipped}) "
+            f"(new={newly_evaluated}, skipped={skipped}, unsupported={unsupported}) "
             f"[{done}/{total} | {done / total * 100:.1f}% | {total - done} to go]"
         )
 
@@ -1701,7 +1714,8 @@ def run_reconstruction_benchmark(
         except KeyboardInterrupt:
             print(
                 f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
-                f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+                f"({unsupported} unsupported) to {session_csv_path.name} "
+                f"(total across all runs: {len(all_rows)})."
             )
     else:
         if os.name == "nt":
@@ -1740,7 +1754,7 @@ def run_reconstruction_benchmark(
                     desc=f"W{slot:02d} idle".ljust(BAR_DESC_WIDTH),
                     leave=True,
                     ncols=BAR_TOTAL_WIDTH,
-                    bar_format="{desc} |{bar:15}| {percentage:3.0f}% [{elapsed}]{postfix}",
+                    bar_format="{desc} |{bar:15}| {percentage:5.1f}% [{elapsed}]{postfix}",
                 )
                 for slot in range(1, actual_workers + 1)
             }
@@ -1757,26 +1771,35 @@ def run_reconstruction_benchmark(
                 initializer=_worker_init,
                 initargs=(needs_edge_model, slot_queue, progress_queue),
             )
-            interrupted = False
+            completed_normally = False
             try:
                 futures = [executor.submit(_run_benchmark_task, t) for t in tasks]
                 for future in as_completed(futures):
                     done += 1
                     res = future.result()
-                    with render_lock:
-                        overall_bar.update(1)
                     _record_result(res, log_fn=_locked_log)
+                    with render_lock:
+                        overall_bar.set_postfix_str(
+                            f"new={newly_evaluated}, unsup={unsupported}",
+                            refresh=False,
+                        )
+                        overall_bar.update(1)
+                completed_normally = True
             except KeyboardInterrupt:
-                interrupted = True
-                executor.shutdown(wait=False, cancel_futures=True)
                 _locked_log(
                     f"\n[RECONSTRUCT INTERRUPTED] Saved {newly_evaluated} new results "
-                    f"to {session_csv_path.name} (total across all runs: {len(all_rows)})."
+                    f"({unsupported} unsupported) to {session_csv_path.name} "
+                    f"(total across all runs: {len(all_rows)})."
                 )
             finally:
-                if not interrupted:
+                if completed_normally:
                     executor.shutdown(wait=True)
-                progress_queue.put(None)
+                else:
+                    _terminate_executor(executor)
+                try:
+                    progress_queue.put(None, timeout=1.0)
+                except Exception:
+                    pass
                 listener.join(timeout=2.0)
                 with render_lock:
                     for bar in worker_bars.values():
@@ -1785,9 +1808,23 @@ def run_reconstruction_benchmark(
 
     print(
         f"[RECONSTRUCT SUMMARY] New: {newly_evaluated}, skipped: {skipped}, "
-        f"total across all runs: {len(all_rows)}"
+        f"unsupported: {unsupported}, total across all runs: {len(all_rows)}"
     )
     return all_rows, result_previews
+
+
+def _terminate_executor(executor: ProcessPoolExecutor, timeout: float = 2.0) -> None:
+    procs = list((getattr(executor, "_processes", None) or {}).values())
+    executor.shutdown(wait=False, cancel_futures=True)
+    for proc in procs:
+        if proc.is_alive():
+            proc.terminate()
+    deadline = time.monotonic() + timeout
+    for proc in procs:
+        if proc.is_alive():
+            proc.join(timeout=max(0.0, deadline - time.monotonic()))
+        if proc.is_alive():
+            proc.kill()
 
 
 def load_reconstruct_scenarios(
@@ -1856,7 +1893,6 @@ if __name__ == "__main__":
 
     SHOW_PREVIEW = False
 
-    # Tune based on physical cores and RAM (e.g., 6 for a 6C/12T CPU, 8-10 for 12 physical cores, 1 for exact timing)
     MAX_WORKERS = max(1, os.cpu_count() - 3)
 
     # splitting_scenarios = [
@@ -1888,7 +1924,7 @@ if __name__ == "__main__":
     #     },
     # ]
 
-    reconstruct_scenarios_path = DATA_DIR / "reconstruct_scenarios.json"
+    reconstruct_scenarios_path = DATA_DIR / "reconstruct_scenarios_strips.json"
     reconstruct_scenarios = load_reconstruct_scenarios(
         reconstruct_scenarios_path,
         load_model=False,
