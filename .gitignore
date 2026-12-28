@@ -22,3 +22,5 @@ data/train_docs/
 data/final_test/
 # caches of the experiments
 experiments/*/cache/
+# results of experiments - solved images
+results/benchmark_long/images/

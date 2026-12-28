@@ -1389,11 +1389,14 @@ def run_reconstruction_benchmark(
     newly_evaluated = 0
     skipped = 0
 
+    if allowed_doc_ids is not None:
+        manifest_entries = [e for e in manifest_entries if e["doc_id"] in allowed_doc_ids]
+    total = len(manifest_entries) * len(reconstruct_scenarios)
+    done = 0
+
     try:
         for entry in manifest_entries:
             doc_id = entry["doc_id"]
-            if allowed_doc_ids is not None and doc_id not in allowed_doc_ids:
-                continue
 
             cut_id = entry["cut_id"]
             split_method_val = entry["split_method"]
@@ -1405,6 +1408,7 @@ def run_reconstruction_benchmark(
                 run_key = (cut_id, rec_name, rec_params_str)
                 if run_key in completed_keys:
                     skipped += 1
+                    done += 1
                 else:
                     pending_recs.append((rec_cfg, run_key))
 
@@ -1414,6 +1418,8 @@ def run_reconstruction_benchmark(
             case = load_prepared_case_from_manifest_entry(entry, extraction_method=extraction_method)
 
             for rec_cfg, run_key in pending_recs:
+                done += 1
+                
                 if case.detected_shape not in rec_cfg["supported_shapes"]:
                     continue
 
@@ -1433,10 +1439,10 @@ def run_reconstruction_benchmark(
                     completed_keys.add(run_key)
                     all_rows.append(row)
 
-                    safe_rec = rec_name.replace(" ", "_").replace("+", "_")
-                    cut_id = entry.get("cut_id", f"{doc_id}__{case.splitting_method.name}")
-                    out_img_name = f"{cut_id}__{safe_rec}.png"
-                    _imwrite_unicode(images_out_dir / out_img_name, result_image)
+                    # safe_rec = rec_name.replace(" ", "_").replace("+", "_")
+                    # cut_id = entry.get("cut_id", f"{doc_id}__{case.splitting_method.name}")
+                    # out_img_name = f"{cut_id}__{safe_rec}.png"
+                    # _imwrite_unicode(images_out_dir / out_img_name, result_image)
 
                     if collect_previews:
                         preview_img = render_benchmark_preview(result_image, row)
@@ -1448,6 +1454,7 @@ def run_reconstruction_benchmark(
                         f"[RECONSTRUCT] {doc_id} | {split_method_val} | {rec_name} "
                         f"-> loc_rot_error={row['loc_rot_error']}, cer={row['ocr_cer']} "
                         f"(new={newly_evaluated}, skipped={skipped})"
+                        f"[{done}/{total} | {done / total * 100:.1f}% | {total - done} to go] "
                     )
                 except KeyboardInterrupt:
                     raise
@@ -1543,48 +1550,48 @@ if __name__ == "__main__":
 
     SHOW_PREVIEW = False
 
-    splitting_scenarios = [
-        {
-            "splitting_method": SplittingMethod.RANDOM_VERTICAL,
-            "splitting_params": {"strips_vertical_n": 8},
-            "rotation_option": RotationOption.NO_ROTATION.value,
-        },
-        {
-            "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
-            "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
-            "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        },
-        {
-            "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
-            "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 4,
-                                 "even_width": True, "equal_segments": True},
-            "rotation_option": RotationOption.NO_ROTATION.value,
-        },
-        {
-            "splitting_method": SplittingMethod.VORONOI_POLYGONS,
-            "splitting_params": {"points_n": 6},
-            "rotation_option": RotationOption.NO_ROTATION.value,
-        },
-        {
-            "splitting_method": SplittingMethod.BEZIER_CURVES,
-            "splitting_params": {"lines_n": 2, "points_k": 1},
-            "rotation_option": RotationOption.ROTATION_RANDOM.value,
-        },
-    ]
+    # splitting_scenarios = [
+    #     {
+    #         "splitting_method": SplittingMethod.RANDOM_VERTICAL,
+    #         "splitting_params": {"strips_vertical_n": 8},
+    #         "rotation_option": RotationOption.NO_ROTATION.value,
+    #     },
+    #     {
+    #         "splitting_method": SplittingMethod.RANDOM_RECTANGLES,
+    #         "splitting_params": {"strips_vertical_n": 2, "strips_horizontal_n": 3},
+    #         "rotation_option": RotationOption.ROTATION_RANDOM.value,
+    #     },
+    #     {
+    #         "splitting_method": SplittingMethod.SEGMENTED_STRIPS,
+    #         "splitting_params": {"strips_vertical_n": 4, "strips_horizontal_n": 4,
+    #                              "even_width": True, "equal_segments": True},
+    #         "rotation_option": RotationOption.NO_ROTATION.value,
+    #     },
+    #     {
+    #         "splitting_method": SplittingMethod.VORONOI_POLYGONS,
+    #         "splitting_params": {"points_n": 6},
+    #         "rotation_option": RotationOption.NO_ROTATION.value,
+    #     },
+    #     {
+    #         "splitting_method": SplittingMethod.BEZIER_CURVES,
+    #         "splitting_params": {"lines_n": 2, "points_k": 1},
+    #         "rotation_option": RotationOption.ROTATION_RANDOM.value,
+    #     },
+    # ]
 
     reconstruct_scenarios_path = DATA_DIR / "reconstruct_scenarios.json"
     reconstruct_scenarios = load_reconstruct_scenarios(reconstruct_scenarios_path)
 
-    generate_cut_cases(
-        doc_paths=doc_paths,
-        manifests_dir=manifests_dir,
-        cuts_dir=cuts_dir,
-        splitting_scenarios=splitting_scenarios if bench_type == "SHORT" else None,
-        scenarios_per_group=3,
-        same_scenarios_for_all_docs=False,
-        edge_pixel_option=EdgePixelAttributionOption.NON_RANDOM_ATTRIBUTION.value,
-        base_seed=42,
-    )
+    # generate_cut_cases(
+    #     doc_paths=doc_paths,
+    #     manifests_dir=manifests_dir,
+    #     cuts_dir=cuts_dir,
+    #     splitting_scenarios=splitting_scenarios if bench_type == "SHORT" else None,
+    #     scenarios_per_group=3,
+    #     same_scenarios_for_all_docs=False,
+    #     edge_pixel_option=EdgePixelAttributionOption.NON_RANDOM_ATTRIBUTION.value,
+    #     base_seed=42,
+    # )
 
     results, result_previews = run_reconstruction_benchmark(
         manifests_dir=manifests_dir,
@@ -1596,7 +1603,7 @@ if __name__ == "__main__":
         collect_previews=SHOW_PREVIEW,
     )
 
-    print("\n" + format_results_table(results))
+    # print("\n" + format_results_table(results))
 
     if SHOW_PREVIEW:
         show_benchmark_viewer(result_previews)

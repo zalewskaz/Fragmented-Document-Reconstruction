@@ -1052,7 +1052,7 @@ def reconstruct_best_matches_recursively(
 
 def reconstruct_atsp_ortools(
     processed_fragments: list[dict],
-    time_limit_seconds: int = 5,
+    time_limit_seconds: int = 10,
     use_anchor: bool = False,
     score_function: Callable[[dict, dict], float] = score_compare_edge_pixels,
     blank_edge_protection: bool = False,
