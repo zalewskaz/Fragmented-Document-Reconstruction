@@ -36,7 +36,6 @@ from reconstruction_algorithms import run_emd, run_evolution_cluster, run_pairwi
 from src.processing import mask_generator, image_splitter
 from utils import read_image
 from src.reconstruction_algorithms.nn_models import default_device, load_edge_model
-from src.ui.main_window import EDGE_WEIGHTS_PATH
 
 from scipy.optimize import linear_sum_assignment
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
@@ -45,6 +44,8 @@ from rapidfuzz.distance import Levenshtein
 from dataclasses import dataclass
 from reconstruction_algorithms.auto import Shape, _classify_rectangular_layout, get_shape
 from scipy.spatial import cKDTree
+
+EDGE_WEIGHTS_PATH = ROOT_DIR / "weights" / "edge.pt"
 
 _OCR_ENGINE: RapidOCR | None = None
 _ORIG_OCR_CACHE: dict[Path, str] = {}
@@ -482,7 +483,7 @@ def _load_all_manifests(manifests_dir: Path) -> list[dict[str, Any]]:
     return list(merged.values())
 
 
-def _load_all_csv_rows(runs_dir: Path) -> list[dict[str, str]]:
+def load_all_csv_rows(runs_dir: Path) -> list[dict[str, str]]:
     if not runs_dir.is_dir():
         return []
     all_rows: list[dict[str, str]] = []
@@ -503,7 +504,7 @@ def _load_all_csv_rows(runs_dir: Path) -> list[dict[str, str]]:
 
 def merge_all_results(runs_dir: Path, merged_csv_path: Path) -> list[dict[str, str]]:
     """Combines all per-machine/per-run CSV files from `runs_dir` into one deduplicated CSV."""
-    rows = _load_all_csv_rows(runs_dir)
+    rows = load_all_csv_rows(runs_dir)
     if rows:
         save_results_csv(rows, merged_csv_path)
     return rows
@@ -1368,7 +1369,7 @@ def run_reconstruction_benchmark(
 
     allowed_doc_ids = {p.stem for p in doc_paths} if doc_paths is not None else None
 
-    existing_rows = _load_all_csv_rows(runs_dir)
+    existing_rows = load_all_csv_rows(runs_dir)
     completed_keys: set[tuple[str, str, str]] = {
         (
             r["cut_id"],

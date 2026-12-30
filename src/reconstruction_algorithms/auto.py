@@ -1,11 +1,30 @@
+import json
+from pathlib import Path
+from typing import Any
+import joblib
+import numpy as np
+import pandas as pd
 from enum import Enum
-from typing import Counter
 import cv2
 import numpy as np
 from src.models.fragment import ImageFragment
 from src.models.parameters_enums import ReconstructingMethod
-from src.processing.fragment_straightening import largest_contour, is_rectangle
-from src.reconstruction_algorithms import run_evolution_cluster, run_emd, run_pairwise, run_rectangles
+from src.processing.fragment_straightening import largest_contour
+from types import SimpleNamespace
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+SCENARIOS_PATH = ROOT_DIR / "data" / "reconstruct_scenarios.json"
+SELECTOR_MODEL_PATH = ROOT_DIR / "data" / "auto_selector.joblib"
+
+_SELECTOR_MODEL = None
+_CACHED_SCENARIOS: list[dict[str, Any]] | None = None
+
+FN_TO_METHOD: dict[str, ReconstructingMethod] = {
+    "run_emd": ReconstructingMethod.EMD,
+    "run_evolution_cluster": ReconstructingMethod.EVOLUTION,
+    "run_pairwise": ReconstructingMethod.PAIRWISE,
+    "run_rectangles": ReconstructingMethod.RECTANGLES,
+}
 
 class Shape(str, Enum):
     STRIPS = "Strip"
@@ -16,6 +35,58 @@ class Shape(str, Enum):
     CURVES = "Curved shapes"
     UNKNOWN = "Unknown"
 
+ALL_KNOWN_SHAPES = {
+    Shape.STRIPS,
+    Shape.GRID,
+    Shape.SEGMENTS,
+    Shape.RECTANGLES,
+    Shape.POLYGONS,
+    Shape.CURVES,
+}
+
+
+def _get_selector_model():
+    global _SELECTOR_MODEL
+    if _SELECTOR_MODEL is None:
+        if not SELECTOR_MODEL_PATH.is_file():
+            raise FileNotFoundError(f"Auto-selector model not found: {SELECTOR_MODEL_PATH}")
+        _SELECTOR_MODEL = joblib.load(SELECTOR_MODEL_PATH)
+    return _SELECTOR_MODEL
+
+
+def _get_reconstruct_scenarios() -> list[dict[str, Any]]:
+    global _CACHED_SCENARIOS
+    if _CACHED_SCENARIOS is None:
+        with open(SCENARIOS_PATH, mode="r", encoding="utf-8") as f:
+            raw = json.load(f)
+
+        parsed: list[dict[str, Any]] = []
+        for item in raw:
+            if not item.get("enabled", True):
+                continue
+
+            raw_shapes = item.get("supported_shapes", "ALL")
+            if raw_shapes == "ALL":
+                supported = set(ALL_KNOWN_SHAPES)
+            else:
+                supported = {
+                    Shape[s.upper()] if s.upper() in Shape.__members__ else Shape(s)
+                    for s in raw_shapes
+                }
+
+            clean_params = {
+                k: v for k, v in item.get("reconstruct_params", {}).items()
+                if k != "model"
+            }
+
+            parsed.append({
+                "reconstruct_name": item["reconstruct_name"],
+                "supported_shapes": supported,
+                "method": FN_TO_METHOD[item["reconstruct_fn"]],
+                "params": clean_params,
+            })
+        _CACHED_SCENARIOS = parsed
+    return _CACHED_SCENARIOS
 
 def _cluster_1d(values: list[float], tol: float) -> list[tuple[float, list[int]]]:
     """Groups 1D values within `tol` of the cluster mean; returns `(mean, indices)` sorted by count desc."""
@@ -203,17 +274,39 @@ def get_shape(
 
     return Shape.POLYGONS
 
-def choose_reconstruction_method(fragments: list[ImageFragment]) -> ReconstructingMethod:
+def choose_reconstruction_method(
+    fragments: list[ImageFragment],
+) -> tuple[ReconstructingMethod, dict[str, Any]]:
+    from .benchmarking import get_features
+
     shape = get_shape(fragments)
 
-    match shape:
-        case Shape.STRIPS:
-            return ReconstructingMethod.PAIRWISE
-        case Shape.RECTANGLES | Shape.GRID | Shape.SEGMENTS:
-            return ReconstructingMethod.RECTANGLES
-        case Shape.POLYGONS:
-            return ReconstructingMethod.EVOLUTION
-        case Shape.CURVES:
-            return ReconstructingMethod.EMD
-        case _:
-            return ReconstructingMethod.EVOLUTION
+    candidates = [
+        sc for sc in _get_reconstruct_scenarios()
+        if shape in sc["supported_shapes"]
+    ]
+    if not candidates:
+        return ReconstructingMethod.EVOLUTION, {}
+
+    case = SimpleNamespace(
+        extracted_fragments=fragments,
+        detected_shape=shape,
+    )
+    raw_feats = get_features(case)
+    base_row = {
+        **raw_feats,
+        "ext_frags": raw_feats["n_frag"],
+        "detected_shape": shape.value,
+    }
+
+    candidate_rows = [
+        {**base_row, "reconstruct": sc["reconstruct_name"]}
+        for sc in candidates
+    ]
+    X_candidates = pd.DataFrame(candidate_rows)
+
+    model = _get_selector_model()
+    predicted_errors = model.predict(X_candidates)
+    best_sc = candidates[int(np.argmin(predicted_errors))]
+
+    return best_sc["method"], dict(best_sc["params"])

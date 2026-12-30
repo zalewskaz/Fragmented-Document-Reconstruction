@@ -511,6 +511,10 @@ class MainWindow(ctk.CTk):
                 messagebox.showwarning("Time limit reached", value)
             elif kind == "status":
                 self.set_status(value, auto_hide=False)
+            elif kind == "progress_prefix":
+                self._progress_prefix = value
+                if self._progress_active:
+                    self.status_label.configure(text=f"{value}...")
             elif kind == "image":
                 self.render_image_on_ui(value)
             elif kind == "done":
@@ -763,10 +767,13 @@ class MainWindow(ctk.CTk):
         progress_callback = self.update_progress
 
         self.start_progress(f"Reconstructing ({method})")
+        resolved_method = {"value": method}
 
         def work():
-            result = self.reconstruct(fragments, method, params, background, pieces_on_background,
-                                      stop_callback, progress_callback)
+            result = self.reconstruct(
+                fragments, method, params, background, pieces_on_background,
+                stop_callback, progress_callback, resolved_method=resolved_method
+            )
             raise_if_stopped(stop_callback)
             return result
 
@@ -777,12 +784,12 @@ class MainWindow(ctk.CTk):
             ProjectSession.fragments_in_reconstructed = fragments_in_reconstructed
             self.render_image_on_ui(image)
             self.sidebar.set_save_enabled(True)
-            self.set_status(f"Reconstructed with {method}.")
+            self.set_status(f"Reconstructed with {resolved_method['value']}.")
 
         self.run_in_background(work, on_done)
 
     def reconstruct(self, fragments: list[ImageFragment], method: str, params: dict, background,
-                    pieces_on_background: np.ndarray | None, stop_callback, progress_callback=None):
+                    pieces_on_background: np.ndarray | None, stop_callback, progress_callback=None, resolved_method: dict | None = None):
         """
         Puts the fragments together with the given method; run in the worker thread.
 
@@ -799,8 +806,11 @@ class MainWindow(ctk.CTk):
             tuple[np.ndarray, list[ImageFragment]]: The reconstructed image and the fragments in it.
         """
         if method == ReconstructingMethod.AUTO:
-            method = choose_reconstruction_method(fragments)
-            params = {}
+            chosen_method, params = choose_reconstruction_method(fragments)
+            method = chosen_method.value
+            if resolved_method is not None:
+                resolved_method["value"] = method
+            self.messages.put(("progress_prefix", f"Reconstructing ({method})"))
 
         match method:
             case ReconstructingMethod.EMD:

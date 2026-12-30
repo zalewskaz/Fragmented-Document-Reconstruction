@@ -122,14 +122,12 @@ class SidebarFrameModule2(ctk.CTkFrame):
             command=self.reconstruct_parameters_show
         )
         self.reconstruct_opt_dropdown.grid(row=0, column=1, sticky="ew")
-        self.reconstruct_opt_dropdown.set(ReconstructingMethod.EVOLUTION.value)
+        self.reconstruct_opt_dropdown.set(ReconstructingMethod.AUTO.value)
 
         # Parameters for the selected reconstruction method
         self.dynamic_params_frame = ctk.CTkFrame(self.param_frame, fg_color="transparent")
         self.dynamic_params_frame.grid(row=2, column=0, columnspan=2, padx=10, pady=2, sticky="ew")
         self.dynamic_params_frame.grid_columnconfigure(1, weight=1)
-
-        self.reconstruct_parameters_show(ReconstructingMethod.EVOLUTION.value)
 
         # Reset button
         self.reset_params_button = ctk.CTkButton(
@@ -138,6 +136,8 @@ class SidebarFrameModule2(ctk.CTkFrame):
             command=self.reset_params_action
         )
         self.reset_params_button.grid(row=3, column=0, columnspan=2, padx=14, pady=(6, 10))
+
+        self.reconstruct_parameters_show(ReconstructingMethod.AUTO.value)
 
         # Run and Save buttons placed side by side
         self.reconstruct_buttons_frame = ctk.CTkFrame(frame, fg_color="transparent")
@@ -170,6 +170,11 @@ class SidebarFrameModule2(ctk.CTkFrame):
 
     def reconstruct_parameters_show(self, reconstruction_mode_str):
         reconstruction_mode = ReconstructingMethod(reconstruction_mode_str)
+
+        if reconstruction_mode == ReconstructingMethod.AUTO:
+            self.reset_params_button.grid_remove()
+        else:
+            self.reset_params_button.grid()
 
         for widget in self.dynamic_params_frame.winfo_children():
             widget.destroy()
