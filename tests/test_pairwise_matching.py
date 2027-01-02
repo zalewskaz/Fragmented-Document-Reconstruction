@@ -564,7 +564,7 @@ class TestProcessFragments:
     def test_single_pixel_wide_strip_handled_safely(self, monkeypatch):
         # Isolate process_fragments from straighten_fragments, which drops 0-area 1px strips
         monkeypatch.setattr(
-            pm, "straighten_fragments", lambda frags: [(f, True) for f in frags]
+            pm, "straighten_fragments", lambda frags, stop_callback=None: [(f, True) for f in frags]
         )
         thin = make_solid_bgra(30, 1, bgr=(100, 100, 100), alpha=255)
         frag = wrap_strips_as_fragments([thin], pad_left=2, pad_right=2)
@@ -1134,7 +1134,7 @@ class TestRunPairwise:
     @pytest.fixture(autouse=True)
     def _stub_orient_fragment(self, monkeypatch):
         """Avoids slow/text-dependent orientation guessing on synthetic sine-wave docs."""
-        monkeypatch.setattr(pm, "orient_fragment", lambda frag: (frag, False))
+        monkeypatch.setattr(pm, "orient_fragment", lambda frag, stop_callback=None: (frag, False))
 
     def test_empty_or_all_transparent_returns_none_tuple(self):
         assert pm.run_pairwise([]) == (None, [])
@@ -1233,7 +1233,7 @@ class TestRunPairwise:
         frags = wrap_strips_as_fragments(strips, order=[2, 0, 1])
         called = False
 
-        def flip_180(frag: ImageFragment):
+        def flip_180(frag: ImageFragment, stop_callback=None):
             nonlocal called
             called = True
             return (
@@ -1260,6 +1260,54 @@ class TestRunPairwise:
         assert pm.run_pairwise(
             frags, matching_algorithm="atsp", stop_callback=lambda: True
         ) == (None, [])
+
+    @pytest.mark.parametrize(
+        "matching_algorithm, anchor, use_best_buddies",
+        [
+            ("greedy recursive", "single_side", False),
+            ("greedy recursive", "single_side", True),
+            ("append to anchor", "single_side", False),
+            ("append to anchor", "both", False),
+            ("atsp", "single_side", False),
+            ("atsp", "single_side", True),
+        ],
+    )
+    def test_stop_during_matching_ends_early(self, matching_algorithm, anchor, use_best_buddies):
+        _, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=10
+        )
+        frags = wrap_strips_as_fragments(strips, pad_left=2, pad_right=2, order=[4, 1, 3, 0, 2])
+        calls = 0
+
+        # the first checks come from straightening the 5 strips, Stop is pressed later - during the matching
+        def stop_after_15_calls():
+            nonlocal calls
+            calls += 1
+            return calls >= 15
+
+        result = pm.run_pairwise(
+            frags,
+            matching_algorithm=matching_algorithm,
+            anchor=anchor,
+            use_best_buddies=use_best_buddies,
+            stop_callback=stop_after_15_calls,
+        )
+        assert result == (None, [])
+        # it stopped at the first check after Stop was pressed
+        assert calls == 15
+
+    def test_stop_never_pressed_gives_the_same_result(self):
+        doc, strips = make_synthetic_document(
+            height=60, strip_width=24, num_strips=5, left_margin=10, right_margin=10
+        )
+        frags = wrap_strips_as_fragments(strips, order=[4, 1, 3, 0, 2])
+
+        without_stop, _ = pm.run_pairwise(frags)
+        with_stop, out_frags = pm.run_pairwise(frags, stop_callback=lambda: False)
+
+        assert np.array_equal(with_stop, without_stop)
+        assert matches_ignoring_180(with_stop, doc)
+        assert len(out_frags) == 5
 
     def test_unknown_algorithm_and_scoring_fall_back_gracefully(self, capsys):
         doc, strips = make_synthetic_document(
