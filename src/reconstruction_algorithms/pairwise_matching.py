@@ -405,6 +405,7 @@ def process_fragments(
     fragments_list: list[ImageFragment],
     mgc_cols: int = 5,
     max_height_diff: int = 10,
+    stop_callback=None,
 ) -> list[dict]:
     """
     Pre-processes strip fragments by:
@@ -413,11 +414,15 @@ def process_fragments(
        strips 90 degrees clockwise into vertical strips (height >= width)
     3. filtering out strips whose height deviates too far from the median
     4. extracting edge brightness chains, gradient extrapolations, and MGC statistics.
+
+    Returns an empty list if stop_callback (a function returning True if the user pressed Stop) says so.
     """
     if not fragments_list:
         return []
 
-    straightened_fragments_list = straighten_fragments(fragments_list)
+    straightened_fragments_list = straighten_fragments(fragments_list, stop_callback=stop_callback)
+    if stop_callback is not None and stop_callback():
+        return []
     rectangle_fragments = [
         fragment for fragment, is_rectangle in straightened_fragments_list if is_rectangle
     ]
@@ -1220,6 +1225,24 @@ def reconstruct_atsp_ortools(
 # ====================================
 
 
+class _PairwiseStopped(Exception):
+    """Raised inside the matching when the user pressed Stop; run_pairwise then returns no result."""
+
+
+def _stop_checking(score_function: Callable[..., float], stop_callback) -> Callable[..., float]:
+    """
+    Wraps the score function so it checks Stop before scoring each pair of edges.
+
+    Every matching algorithm scores the pairs over and over, so it's where they all spend their time.
+    """
+    def score_or_stop(left: dict, right: dict, **kwargs):
+        if stop_callback():
+            raise _PairwiseStopped
+        return score_function(left, right, **kwargs)
+
+    return score_or_stop
+
+
 def run_pairwise(
     fragments: list[ImageFragment],
     matching_algorithm: str = "greedy recursive",
@@ -1239,7 +1262,7 @@ def run_pairwise(
     allow_rotation: bool = True
 ):
     processed_fragments = process_fragments(
-        fragments, mgc_cols=mgc_cols, max_height_diff=max_height_diff
+        fragments, mgc_cols=mgc_cols, max_height_diff=max_height_diff, stop_callback=stop_callback
     )
     if not processed_fragments:
         return None, []
@@ -1313,9 +1336,15 @@ def run_pairwise(
                 score_compare_edge_pixels, blur_weight=0.0, norm=scoring_norm, max_vertical_offset=max_vertical_offset
             )
 
-    reconstructed_image, reconstructed_fragments = reconstruction_function(
-        processed_fragments, score_function=score_function
-    )
+    if stop_callback is not None:
+        score_function = _stop_checking(score_function, stop_callback)
+
+    try:
+        reconstructed_image, reconstructed_fragments = reconstruction_function(
+            processed_fragments, score_function=score_function
+        )
+    except _PairwiseStopped:
+        return None, []
 
     if reconstructed_image is None:
         return None, []
@@ -1326,6 +1355,8 @@ def run_pairwise(
         original_y=0,
         rotation=0.0,
     )
-    oriented_fragment, was_rotated = orient_fragment(doc_fragment)
+    oriented_fragment, was_rotated = orient_fragment(doc_fragment, stop_callback=stop_callback)
+    if stop_callback is not None and stop_callback():
+        return None, []
 
     return oriented_fragment.data, reconstructed_fragments
