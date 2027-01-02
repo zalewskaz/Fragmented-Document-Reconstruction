@@ -6,6 +6,7 @@ from functools import partial
 
 from models import ImageFragment
 from processing import straighten_fragments, orient_fragment
+from processing.image_splitter import ProcessingStopped, raise_if_stopped
 
 # ======================
 # ANCHORING HELPERS
@@ -1225,19 +1226,15 @@ def reconstruct_atsp_ortools(
 # ====================================
 
 
-class _PairwiseStopped(Exception):
-    """Raised inside the matching when the user pressed Stop; run_pairwise then returns no result."""
-
-
 def _stop_checking(score_function: Callable[..., float], stop_callback) -> Callable[..., float]:
     """
-    Wraps the score function so it checks Stop before scoring each pair of edges.
+    Wraps the score function so it checks Stop before scoring each pair of edges - it raises ProcessingStopped
+    then, and run_pairwise returns no result.
 
     Every matching algorithm scores the pairs over and over, so it's where they all spend their time.
     """
     def score_or_stop(left: dict, right: dict, **kwargs):
-        if stop_callback():
-            raise _PairwiseStopped
+        raise_if_stopped(stop_callback)
         return score_function(left, right, **kwargs)
 
     return score_or_stop
@@ -1343,7 +1340,7 @@ def run_pairwise(
         reconstructed_image, reconstructed_fragments = reconstruction_function(
             processed_fragments, score_function=score_function
         )
-    except _PairwiseStopped:
+    except ProcessingStopped:
         return None, []
 
     if reconstructed_image is None:
